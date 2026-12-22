@@ -1,0 +1,326 @@
+---
+title: "Determine Otava tuber MHSs associated with leaf-specific, tuber-specific, and equally expressed genes in Otava"
+author: "Luke W. Strickland"
+date: "2025-09-03"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+# Keep the same working directory for ALL chunks (knitr otherwise resets setwd() after each chunk)
+knitr::opts_knit$set(root.dir = "/mnt/gs21/scratch/stric132/Otava_ASE/Brose_Atlantic_expression_atlas/tissue_spec_exp_genes/")
+```
+
+Determining Otava tuber MHSs associated with leaf-specific, tuber-specific, and equally expressed genes in Otava.
+
+**NOTE:** FULL organellar genome-filtered Otava tuber MH-seq data used to generate peaks (not subsetted to match Otava leaf MH-seq data). Peaks called w/ `F-seq2`, and only peaks w/ a length of at least 100 bp were retained (453,008 peaks).
+
+**What I need to do:**
+
+1. Get lists of all leaf-specific, tuber-specific, and equally expressed genes from prior work. Simplify to only a big, single-column list of Otava gene IDs corresponding to DMv6.1 genes in these three categories.
+2. Use Otava annotation (GFF3 or BED, read in as GRanges) to get genomic coordinates for all Otava genes.
+3. Read in Otava tuber MHSs from BED (peak files) . . . use these peak files: `/mnt/gs21/scratch/stric132/Otava_ASE/ASCA/DiffBind_08.07.2025/tuber/seq_data_process/full_seq_data_process_09.02.2025/fseq2_callpeak_09.03.2025/OT1+2_peaks_minlen100.bed`
+4. Use GenomicRanges `nearest()` function to identify the nearest gene for each peak. This will yield a list of peaks that are associated with each gene in Otava.
+5. Categorize MHS-gene pairings based on leaf-specific, tuber-specific, and equal expressed categories!
+6. For each category of MHS-gene pairings, further categorize them as promoter (2kb upstream of TSS) & non-promoter (anywhere else).
+
+# Set working directory
+```{r}
+setwd("/mnt/gs21/scratch/stric132/Otava_ASE/Brose_Atlantic_expression_atlas/tissue_spec_exp_genes/")
+```
+
+# Packages
+```{r}
+library(tidyverse)
+library(GenomicRanges)
+```
+
+# 1. Get lists of leaf-specific, tuber-specific, and equally expressed genes
+Get lists of all leaf-specific, tuber-specific, and equally expressed genes from prior work. Simplify to only a big, single-column list of Otava gene IDs corresponding to DMv6.1 genes in these three categories.
+
+## Read in DMv6.1 gene lists
+```{r}
+# Leaf-specific expressed genes 
+leaf_spec <- read_tsv("leaf/all_leaf_specific_exp_genes.tsv", col_names = TRUE) # 425 leaf-specific expressed DMv6.1 genes
+# Tuber-specific expressed genes
+tuber_spec <- read_tsv("tuber/all_tuber_specific_exp_genes.tsv", col_names = TRUE) # 544 tuber-specific expressed DMv6.1 genes
+# Equally expressed genes
+equal <- read_tsv("equal_exp_genes/all_equal_exp_genes.tsv", col_names = TRUE) # 16,980 equally expressed DMv6.1 genes
+```
+
+## Get corresponding Otava gene IDs
+### Leaf-specific
+```{r}
+# Get lists of Otava genes corresponding to leaf-specific expressed DMv6.1 IDs
+leaf_spec_Otava <- leaf_spec |>
+  select(DM_ID, Otava_St1, Otava_St2, Otava_He1, Otava_He2) |>
+  pivot_longer(cols = -DM_ID, values_drop_na = TRUE,
+               names_to = "Haplotype", values_to = "Otava_ID") |>
+  separate(col = Otava_ID, into = c("Otava_ID", "isoform"), sep = "\\.") |>
+  select(Otava_ID) # 1,536 leaf-specific expressed Otava genes
+```
+
+### Tuber-specific
+```{r}
+# Get lists of Otava genes corresponding to tuber-specific expressed DMv6.1 IDs
+tuber_spec_Otava <- tuber_spec |>
+  select(DM_ID, Otava_St1, Otava_St2, Otava_He1, Otava_He2) |>
+  pivot_longer(cols = -DM_ID, values_drop_na = TRUE,
+               names_to = "Haplotype", values_to = "Otava_ID") |>
+  separate(col = Otava_ID, into = c("Otava_ID", "isoform"), sep = "\\.") |>
+  select(Otava_ID) # 1,952 tuber-specific expressed Otava genes
+```
+
+### Equally expressed
+```{r}
+equal_Otava <- equal |>
+  select(DM_ID, Otava_St1, Otava_St2, Otava_He1, Otava_He2) |>
+  pivot_longer(cols = -DM_ID, values_drop_na = TRUE,
+               names_to = "Haplotype", values_to = "Otava_ID") |>
+  separate(col = Otava_ID, into = c("Otava_ID", "isoform"), sep = "\\.") |>
+  select(Otava_ID) # 64,065 equally expressed Otava genes
+```
+
+# 2. Get genomic coordinates for all Otava genes
+Use Otava annotation (GFF3 or BED, read in as GRanges) to get genomic coordinates for all Otava genes.
+
+## All Otava genes
+```{r}
+# Otava annotation
+Otava_bed <- read_tsv("/mnt/home/stric132/JiangLab/genomes/Otava/annotation/Otava.protein-coding.gene.bed",
+                col_names = c("chrom", "start", "end", "name", "strand"))
+# Convert Otava annotation to GRanges object
+Otava_gr <- GRanges(
+  seqnames = Otava_bed$chrom,
+  ranges = IRanges(start = Otava_bed$start + 1, end = Otava_bed$end),
+  strand = Otava_bed$strand,
+  gene_id = Otava_bed$name
+)
+```
+
+## Otava genes per expression category
+Filter `Otava_bed` for genes present in `leaf_spec_Otava`, `tuber_spec_Otava`, and `equal_Otava`.
+
+### Leaf-specific
+```{r}
+# Leaf-specific expressed Otava genes: annotation
+leaf_spec_Otava_coords <- Otava_bed |>
+  filter(name %in% leaf_spec_Otava$Otava_ID)
+# Adjust 0-based BED, convert to GRanges objects
+leaf_spec_Otava_gr <- GRanges(
+  seqnames = leaf_spec_Otava_coords$chrom,
+  ranges = IRanges(start = leaf_spec_Otava_coords$start + 1, end = leaf_spec_Otava_coords$end),
+  strand = leaf_spec_Otava_coords$strand,
+  gene_id = leaf_spec_Otava_coords$name
+)
+```
+
+### Tuber-specific
+```{r}
+# Tuber-specific expressed Otava genes: annotation
+tuber_spec_Otava_coords <- Otava_bed |>
+  filter(name %in% tuber_spec_Otava$Otava_ID)
+# Adjust 0-based BED, convert to GRanges objects
+tuber_spec_Otava_gr <- GRanges(
+  seqnames = tuber_spec_Otava_coords$chrom,
+  ranges = IRanges(start = tuber_spec_Otava_coords$start + 1, end = tuber_spec_Otava_coords$end),
+  strand = tuber_spec_Otava_coords$strand,
+  gene_id = tuber_spec_Otava_coords$name
+)
+```
+
+### Equally expressed
+```{r}
+# Equally expressed Otava genes: annotation
+equal_Otava_coords <- Otava_bed |>
+  filter(name %in% equal_Otava$Otava_ID)
+# Adjust 0-based BED, convert to GRanges objects
+equal_Otava_gr <- GRanges(
+  seqnames = equal_Otava_coords$chrom,
+  ranges = IRanges(start = equal_Otava_coords$start + 1, end = equal_Otava_coords$end),
+  strand = equal_Otava_coords$strand,
+  gene_id = equal_Otava_coords$name
+)
+```
+
+# 3. Read in Otava tuber MHSs
+Read in Otava tuber MHSs from BED (peak files) . . . use these peak files: `/mnt/gs21/scratch/stric132/Otava_ASE/ASCA/DiffBind_08.07.2025/tuber/seq_data_process/full_seq_data_process_09.02.2025/fseq2_callpeak_09.03.2025/OT1+2_peaks_minlen100.bed`
+```{r}
+# Read in tuber peaks
+tuber_peaks <- read_tsv("/mnt/gs21/scratch/stric132/Otava_ASE/ASCA/DiffBind_08.07.2025/tuber/seq_data_process/full_seq_data_process_09.02.2025/fseq2_callpeak_09.03.2025/OT1+2_peaks_minlen100.bed",
+                                 col_names = c("chrom", "start", "end", "name", "strand"))
+# Replace "." in strand column w/ "*", the way GRanges likes it
+tuber_peaks <- tuber_peaks |>
+  mutate(strand = str_replace_all(strand, ".", "*"))
+# Adjust 0-based BED format, convert to GRanges
+tuber_peaks_gr <- GRanges(
+  seqnames = tuber_peaks$chrom,
+  ranges = IRanges(start = tuber_peaks$start + 1, end = tuber_peaks$end),
+  strand = tuber_peaks$strand,
+  peak_id = tuber_peaks$name
+)
+```
+
+# 4. Identify the nearest gene for each Otava tuber peak
+Use GenomicRanges `nearest()` function to identify the nearest gene for each Otava tuber peak. This will yield a list of peaks that are associated with each gene in Otava.
+```{r}
+# Get numeric index of Otava genes near tuber peaks
+tuber_peaks_gene_index <- GenomicRanges::nearest(tuber_peaks_gr,
+                                                Otava_gr)
+# Extract genes from nearest() comparison: for each tuber peak, a gene ID to which it is closest
+tuber_peaks_nearest_genes <- Otava_gr[tuber_peaks_gene_index]
+# Add tuber peak IDs to list, returning peak-gene pairs
+mcols(tuber_peaks_nearest_genes)$peak_id <- mcols(tuber_peaks_gr)$peak_id
+# Convert to tibble . . . will be used for categorizing peak-gene ID pairs into my three expression groups
+tuber_peaks_nearest_genes_tbl <- as_tibble(tuber_peaks_nearest_genes) |>
+  dplyr::rename(chrom = seqnames,
+         gene_start = start,
+         gene_end = end) |>
+  left_join(tuber_peaks,
+            by = c("peak_id" = "name")) |>
+  dplyr::rename(chrom = chrom.x,
+         peak_start = start,
+         peak_end = end,
+         strand = strand.x) |>
+  select(-width, -chrom.y, -strand.y) |>
+  mutate(gene_start = gene_start - 1) |>
+  mutate(peak_start = peak_start - 1)
+```
+
+# 5. Categorize MHS-gene pairings by expression category
+Categorize MHS-gene pairings based on leaf-specific, tuber-specific, and equal expressed categories!
+```{r}
+# Categorize tuber MHS-gene pairings into three categories based on expression category of associated genes
+tuber_MHSs_leaf_spec <- tuber_peaks_nearest_genes_tbl |>
+  filter(gene_id %in% leaf_spec_Otava$Otava_ID) # 4,541 tuber MHSs associated with leaf-specific expressed genes
+tuber_MHSs_tuber_spec <- tuber_peaks_nearest_genes_tbl |>
+  filter(gene_id %in% tuber_spec_Otava$Otava_ID) # 7,317 tuber MHSs associated with tuber-specific expressed genes
+tuber_MHSs_equal <- tuber_peaks_nearest_genes_tbl |>
+  filter(gene_id %in% equal_Otava$Otava_ID) |>
+  # ensure no duplicated peaks / peaks present in multiple categories
+  filter(!peak_id %in% tuber_MHSs_leaf_spec$peak_id) |>
+  filter(!peak_id %in% tuber_MHSs_tuber_spec$peak_id) # 255,458 tuber MHSs associated with Otava genes equally expressed between leaves and tubers
+```
+
+Write these files:
+```{r}
+write_tsv(tuber_MHSs_leaf_spec, "Otava_MHSs_assoc_tissue_spec_exp_genes/tuber_full_09.03.2025/tuber_MHSs_leaf_spec_exp.tsv", col_names = TRUE)
+write_tsv(tuber_MHSs_tuber_spec, "Otava_MHSs_assoc_tissue_spec_exp_genes/tuber_full_09.03.2025/tuber_MHSs_tuber_spec_exp.tsv", col_names = TRUE)
+write_tsv(tuber_MHSs_equal, "Otava_MHSs_assoc_tissue_spec_exp_genes/tuber_full_09.03.2025/tuber_MHSs_equal_exp.tsv", col_names = TRUE)
+```
+
+# 6. Categorize MHS-gene pairings as promoter vs. non-promoter
+For each category of MHS-gene pairings, further categorize them as promoter (2kb upstream of TSS) & non-promoter (anywhere else).
+
+For each gene category: get promoter regions with `GenomicRanges::promoters(gr, upstream = 2000, downstream = 0)`. Overlap coordinates of peaks within each category with these promoter regions with `GenomicRanges::findOverlaps()` . . . how to report the overlapping query/subject?
+
+- if overlap: promoter
+- if no overlap: non-promoter
+
+Take tuber MHSs associated with each gene expression category, determine promoter vs. non-promoter MHSs for each category.
+
+## Leaf-specific expressed genes
+Get promoter regions of appropriate leaf-expressed genes with which tuber MHSs are associated:
+```{r}
+tuber_MHSs_leaf_spec_genes_gr <- unique(GRanges(
+  seqnames = tuber_MHSs_leaf_spec$chrom,
+  ranges = IRanges(start = tuber_MHSs_leaf_spec$gene_start + 1, end = tuber_MHSs_leaf_spec$gene_end),
+  strand = tuber_MHSs_leaf_spec$strand,
+  gene_id = tuber_MHSs_leaf_spec$gene_id)) # make GRanges object of leaf-expressed genes with which tuber MHSs are associated (1,229 genes)
+tuber_MHSs_leaf_spec_proms_gr <- GenomicRanges::promoters(tuber_MHSs_leaf_spec_genes_gr, upstream = 2000, downstream = 0) # promoter regions for those genes (2kb upstream of TSS)
+# Get ranges/coordinates for tuber MHSs associated with these leaf-expressed genes
+tuber_MHSs_leaf_spec_MHSs_gr <- GRanges(
+  seqnames = tuber_MHSs_leaf_spec$chrom,
+  ranges = IRanges(start = tuber_MHSs_leaf_spec$peak_start + 1, end = tuber_MHSs_leaf_spec$peak_end),
+  peak_id = tuber_MHSs_leaf_spec$peak_id)
+# Overlap, report tuber MHSs overlapping 2kb promoter regions!
+hits <- GenomicRanges::findOverlaps(tuber_MHSs_leaf_spec_MHSs_gr, tuber_MHSs_leaf_spec_genes_gr)
+tuber_MHSs_leaf_spec_proms_overlap <- as_tibble(unique(tuber_MHSs_leaf_spec_MHSs_gr[queryHits(hits)])) # 979 tuber MHSs overlapping promoters of leaf-specific expressed genes as a tibble
+```
+
+Lastly, get full information tibbles + write TSV files: tuber MHSs overlapping w/ promoters of leaf-expressed genes vs. all other tuber MHSs associated with leaf-expressed genes (non-promoter):
+```{r}
+# Overlapping promoters
+tuber_MHSs_leaf_spec_proms <- tuber_MHSs_leaf_spec |>
+  filter(peak_id %in% tuber_MHSs_leaf_spec_proms_overlap$peak_id) |> # 979 tuber MHSs overlapping promoters of leaf-specific expressed genes
+  mutate(gene_start = gene_start - 1) |>
+  mutate(peak_start = peak_start - 1)
+write_tsv(tuber_MHSs_leaf_spec_proms, "Otava_MHSs_assoc_tissue_spec_exp_genes/tuber_full_09.03.2025/promoter_vs_nonpromoter/tuber_MHSs_leaf_spec_exp_promoter.tsv", col_names = TRUE)
+# NOT overlapping promoters
+tuber_MHSs_leaf_spec_nonproms <- tuber_MHSs_leaf_spec |>
+  filter(!peak_id %in% tuber_MHSs_leaf_spec_proms_overlap$peak_id) |> # 3,562 tuber MHSs NOT overlapping promoters of leaf-specific expressed genes
+  mutate(gene_start = gene_start - 1) |>
+  mutate(peak_start = peak_start - 1)
+write_tsv(tuber_MHSs_leaf_spec_nonproms, "Otava_MHSs_assoc_tissue_spec_exp_genes/tuber_full_09.03.2025/promoter_vs_nonpromoter/tuber_MHSs_leaf_spec_exp_nonpromoter.tsv", col_names = TRUE)
+```
+
+## Tuber-specific expressed genes
+Get promoter regions of appropriate tuber-expressed genes with which tuber MHSs are associated:
+```{r}
+tuber_MHSs_tuber_spec_genes_gr <- unique(GRanges(
+  seqnames = tuber_MHSs_tuber_spec$chrom,
+  ranges = IRanges(start = tuber_MHSs_tuber_spec$gene_start + 1, end = tuber_MHSs_tuber_spec$gene_end),
+  strand = tuber_MHSs_tuber_spec$strand,
+  gene_id = tuber_MHSs_tuber_spec$gene_id))
+tuber_MHSs_tuber_spec_proms_gr <- GenomicRanges::promoters(tuber_MHSs_tuber_spec_genes_gr, upstream = 2000, downstream = 0) # promoter regions for those genes (2kb upstream of TSS)
+# Get ranges/coordinates for tuber MHSs associated with these tuber-expressed genes
+tuber_MHSs_tuber_spec_MHSs_gr <- GRanges(
+  seqnames = tuber_MHSs_tuber_spec$chrom,
+  ranges = IRanges(start = tuber_MHSs_tuber_spec$peak_start + 1, end = tuber_MHSs_tuber_spec$peak_end),
+  peak_id = tuber_MHSs_tuber_spec$peak_id)
+# Overlap, report tuber MHSs overlapping 2kb promoter regions!
+hits <- GenomicRanges::findOverlaps(tuber_MHSs_tuber_spec_MHSs_gr, tuber_MHSs_tuber_spec_genes_gr)
+tuber_MHSs_tuber_spec_proms_overlap <- as_tibble(unique(tuber_MHSs_tuber_spec_MHSs_gr[queryHits(hits)])) # 1,478 tuber MHSs overlapping promoters of tuber-specific expressed genes as a tibble
+```
+
+Lastly, get full information tibbles + write TSV files: tuber MHSs overlapping w/ promoters of tuber-expressed genes vs. all other tuber MHSs associated with tuber-expressed genes (non-promoter):
+```{r}
+# Overlapping promoters
+tuber_MHSs_tuber_spec_proms <- tuber_MHSs_tuber_spec |>
+  filter(peak_id %in% tuber_MHSs_tuber_spec_proms_overlap$peak_id) |> # 1,478 tuber MHSs overlapping promoters of tuber-specific expressed genes
+  mutate(gene_start = gene_start - 1) |>
+  mutate(peak_start = peak_start - 1)
+write_tsv(tuber_MHSs_tuber_spec_proms, "Otava_MHSs_assoc_tissue_spec_exp_genes/tuber_full_09.03.2025/promoter_vs_nonpromoter/tuber_MHSs_tuber_spec_exp_promoter.tsv", col_names = TRUE)
+# NOT overlapping promoters
+tuber_MHSs_tuber_spec_nonproms <- tuber_MHSs_tuber_spec |>
+  filter(!peak_id %in% tuber_MHSs_tuber_spec_proms_overlap$peak_id) |> # 5,839 tuber MHSs NOT overlapping promoters of tuber-specific expressed genes
+  mutate(gene_start = gene_start - 1) |>
+  mutate(peak_start = peak_start - 1)
+write_tsv(tuber_MHSs_tuber_spec_nonproms, "Otava_MHSs_assoc_tissue_spec_exp_genes/tuber_full_09.03.2025/promoter_vs_nonpromoter/tuber_MHSs_tuber_spec_exp_nonpromoter.tsv", col_names = TRUE)
+```
+
+## Equally expressed genes
+Get promoter regions of appropriate equally genes with which tuber MHSs are associated (CHECK CAREFULLY, MY BRAIN IS CURRENTLY FAILING):
+```{r}
+tuber_MHSs_equal_genes_gr <- unique(GRanges(
+  seqnames = tuber_MHSs_equal$chrom,
+  ranges = IRanges(start = tuber_MHSs_equal$gene_start + 1, end = tuber_MHSs_equal$gene_end),
+  strand = tuber_MHSs_equal$strand,
+  gene_id = tuber_MHSs_equal$gene_id))
+tuber_MHSs_equal_proms_gr <- GenomicRanges::promoters(tuber_MHSs_equal_genes_gr, upstream = 2000, downstream = 0) # promoter regions for those genes (2kb upstream of TSS)
+# Get ranges/coordinates for tuber MHSs associated with these leaf-expressed genes
+tuber_MHSs_equal_MHSs_gr <- GRanges(
+  seqnames = tuber_MHSs_equal$chrom,
+  ranges = IRanges(start = tuber_MHSs_equal$peak_start + 1, end = tuber_MHSs_equal$peak_end),
+  peak_id = tuber_MHSs_equal$peak_id)
+# Overlap, report tuber MHSs overlapping 2kb promoter regions!
+hits <- GenomicRanges::findOverlaps(tuber_MHSs_equal_MHSs_gr, tuber_MHSs_equal_genes_gr)
+tuber_MHSs_equal_proms_overlap <- as_tibble(unique(tuber_MHSs_equal_MHSs_gr[queryHits(hits)])) # 52,902 tuber MHSs overlapping promoters of equally expressed genes as a tibble
+```
+
+Lastly, get full information tibbles + write TSV files: tuber MHSs overlapping w/ promoters of equally expressed genes vs. all other tuber MHSs associated with equally expressed genes (non-promoter):
+```{r}
+# Overlapping promoters
+tuber_MHSs_equal_proms <- tuber_MHSs_equal |>
+  filter(peak_id %in% tuber_MHSs_equal_proms_overlap$peak_id) |> # 52,902 tuber MHSs overlapping promoters of equally expressed genes
+  mutate(gene_start = gene_start - 1) |>
+  mutate(peak_start = peak_start - 1)
+write_tsv(tuber_MHSs_equal_proms, "Otava_MHSs_assoc_tissue_spec_exp_genes/tuber_full_09.03.2025/promoter_vs_nonpromoter/tuber_MHSs_equal_exp_promoter.tsv", col_names = TRUE)
+# NOT overlapping promoters
+tuber_MHSs_equal_nonproms <- tuber_MHSs_equal |>
+  filter(!peak_id %in% tuber_MHSs_equal_proms_overlap$peak_id) |> # 202,556 tuber MHSs NOT overlapping promoters of equally expressed genes
+  mutate(gene_start = gene_start - 1) |>
+  mutate(peak_start = peak_start - 1)
+write_tsv(tuber_MHSs_equal_nonproms, "Otava_MHSs_assoc_tissue_spec_exp_genes/tuber_full_09.03.2025/promoter_vs_nonpromoter/tuber_MHSs_equal_exp_nonpromoter.tsv", col_names = TRUE)
+```
+

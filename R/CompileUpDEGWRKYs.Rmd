@@ -1,0 +1,50 @@
+---
+title: "CompileUpDEGWRKYs_12.18.2026.Rmd"
+author: "Luke W. Strickland"
+date: "2026-12-18"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+Make for informative list of 24 WRKY genes upregulated in *rap3* tubers.
+
+# Packages
+```{r}
+library(tidyverse)
+```
+
+# Files
+```{r}
+# Single-column list of 24 upregulated WRKYs
+wrkys <- read_tsv("/mnt/research/jjiang_plb/stric132/StRAP3/RNA-seq/FuncAnalysisDEGs/12.03.2026/WRKY_rap3_Tuber_Up-DEGs.tsv",
+                  col_names = "gene_ID")
+
+# DEG information (rap3 tubers; includes Janv1.1 functional annotations)
+funcDEGs_rap3_tuber <- read_tsv("/mnt/research/jjiang_plb/stric132/StRAP3/RNA-seq/FuncAnalysisDEGs/12.03.2026/funcDEGS_rap3_tuber.tsv",
+                                col_names = TRUE)
+```
+
+# Join
+```{r}
+wrkys_info <- wrkys |>
+  left_join(funcDEGs_rap3_tuber, by = "gene_ID")
+wrkys_info
+```
+
+# Save file(s)
+```{r}
+write_tsv(wrkys_info,
+          file = "/mnt/research/jjiang_plb/stric132/StRAP3/RNA-seq/FuncAnalysisDEGs/12.03.2026/WRKY_rap3_Tuber_Up-DEGs_FuncAnno.tsv",
+          col_names = TRUE)
+```
+
+
+
+
+
+
+
+

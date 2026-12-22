@@ -1,0 +1,503 @@
+---
+title: "Expression comparison for potato TOE-like genes and their tomato/etuberosum
+  orthologs"
+author: "Luke W. Strickland"
+date: "2026-04-13"
+output: html_document
+---
+
+DATE: 04.30.2026
+Set output version as "v2_RemoveEtuberosum_04.30.2026", as this script version exists on branch 'remove_etuberosum_redo_analysis'. The original version of this script including etuberosum expression data and relevant plot file paths are still on branch 'main'.
+```{r}
+out_version <- "v2_RemoveEtuberosum_04.30.2026"
+out_dir <- paste0("/mnt/gs21/scratch/stric132/StRAP3/StRAP3_tomato_etuberosum_ortholog_analysis_04.03.2026/RAP3_potato_tomato_etuberosum_Expression_comparison_04.10.2026/heatmaps_", out_version, "/")
+
+# Create the directory if it doesn't exist already
+dir.create(out_dir, showWarnings = FALSE)
+```
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+I want to make a heatmap in which I will roughly compare the expression of the five potato TOE-like genes and the expression of their orthologs in analagous tomato tissues, according to expression data. Here is how I would like the structure of this to be:
+- Genes as rows, tissues as columns.
+- Make five individual small heatmaps, one for each gene, from top to bottom: i) average z-score for that potato gene across the four alleles in that tissue, and ii) tomato expression in that tissue. Then either patchwork them together, if I can do that vertically, or manually stitch them together in Adobe Illustrator.
+- Columns, from left to right: Leaf, Immature Flower (Tomato: Flower Bud), Mature Flower (Tomato: Flower), Immature Fruit (Tomato: Immature Green), Mature Fruit (Tomato: Mature Green), Stem, Stolon, Tuber.
+- For any missing data (e.g., tomatoes don't have stolons or tubers), mark as "NA" in the data table --> fill in those cells with gray.
+
+Expression data for these two species will come from:
+1) Potato (Atlantic): Brose et al., 2025
+2) Tomato (MicroTom): Xue et al., 2023 (which actually used RNA-seq data from Li et al., 2020)
+
+I will tackle this one species at a time, the wrangle the data into the appropriate format for this.
+
+# Packages
+```{r}
+# Packages
+library(tidyverse)
+library(readxl)
+library(RColorBrewer)
+library(scales)
+library(showtext)
+showtext_auto()
+font_add_google("Inter", "inter")
+```
+
+# POTATO: Expression data from Brose et al., 2025
+Brose et al., 2025: https://doi.org/10.1111/tpj.70557
+Load expression data, filter for TOE-like genes, and calculate z-scores.
+```{r}
+Atl_exp <- read_xlsx("/mnt/gs21/scratch/stric132/Otava_ASE/Brose_Atlantic_expression_atlas/SuppTable_S3_AtlanticExpression.xlsx",
+                          skip = 1,
+                          col_names = TRUE)
+
+# Filter for TOE-like genes
+TOE_exp <- Atl_exp |>
+  filter(str_detect(Function, "TARGET OF EARLY"))
+
+# Calculate z-scores for potato TOE-like genes
+# Pivot_longer()
+TOE_exp_long <- TOE_exp |>
+  pivot_longer(cols = `Leaf BTH Treatment`:`Leaf 6pm`,
+               names_to = "condition",
+               values_to = "logTPM")
+# Calculate mean exp val for each gene across tissues
+TOE_exp_long_mean <- TOE_exp_long |>
+  group_by(Gene_ID) |>
+  mutate(mean = mean(logTPM)) |>
+  ungroup()
+
+# Now calculate z-scores
+# (i.e., how many standard deviations away from the mean expression the gene is expressed,
+# and in what direction: + means higher than average, - means lower than average, 0 is average)
+TOE_exp_long_z <- TOE_exp_long_mean |>
+  group_by(Gene_ID) |>
+  mutate(z.score = (logTPM - mean)/sd(logTPM)) |>
+  ungroup() |>
+  select(Gene_ID, DM_ID, condition, z.score) # simplify!
+```
+
+For each gene (DM_ID) in each tissue, I want to average the z-scores, resulting in one z-score for each DM_ID. Following this calculation using all tissues assayed, select out tissues of interest. Simplify to one row per gene-tissue combination. Make a Tissue column based on condition, and use to further average z-scores, delivering one z-score per gene per Tissue.
+```{r}
+# Average z-scores across alleles
+TOE_exp_long_zmean <- TOE_exp_long_z |>
+  group_by(DM_ID, condition) |>
+  mutate(z.mean = mean(z.score)) |>
+  ungroup() |>
+  filter(!str_detect(condition, "Control|Treatment"),
+         str_detect(condition, "Leaf|Flower|Fruit|Stem|Stolon|Tuber")) # select out tissues of interest
+
+# Simplify, get Tissue column, further average z-score based on Tissue, and simplify data table.
+TOE_exp_long_zmean_simpl <- TOE_exp_long_zmean |>
+  distinct(DM_ID, condition, .keep_all = TRUE) |> # only get one row per z.mean per gene-condition combo
+  select(-Gene_ID, -z.score) |> # remove unneccessary columns
+  mutate(Tissue = case_when( # make Tissue column
+    str_detect(condition, "Leaf") ~ "Leaf",
+    str_detect(condition, "Flower Closed") ~ "Flower Immature",
+    str_detect(condition, "Flower Open") ~ "Flower Mature",
+    str_detect(condition, "Stolon") ~ "Stolon",
+    str_detect(condition, "Tuber") ~ "Tuber",
+    T ~ condition
+  )) |>
+  group_by(DM_ID, Tissue) |>
+  mutate(z.mean.Tissue = mean(z.mean)) |> # get one avg z-score for each gene in each tissue
+  ungroup() |>
+  select(-condition, -z.mean) |> # remove unneccessary columns
+  distinct(DM_ID, Tissue, .keep_all = TRUE) # for each gene, delivers one z-score per tissue.
+
+# With z-scores calculated, check/clip outliers in data.
+quantile(TOE_exp_long_zmean_simpl$z.mean.Tissue, 0.95) # 95th percentile = 1.39
+TOE_exp_long_zmean_simpl <- TOE_exp_long_zmean_simpl %>% 
+  mutate(z.clipped = case_when(
+    z.mean.Tissue > 1.39 ~ 1.39,
+    z.mean.Tissue < -1.39 ~ -1.39,
+    T ~ z.mean.Tissue
+  )) |>
+  select(-z.mean.Tissue) |> # remove unnecessary column
+  rename(Gene_ID = DM_ID)
+```
+
+Before moving on to tomato, check simple heatmap of this data.
+```{r}
+TOE_exp_long_zmean_simpl_heat <- ggplot(TOE_exp_long_zmean_simpl, aes(x = Tissue, y = Gene_ID)) +
+  geom_tile(aes(fill = z.clipped)) +
+  #facet_grid(.~ Tissue, scales = "free", space = "free") +
+  scale_fill_gradientn(colors = rev(brewer.pal(11, "RdBu"))) +
+  labs(x = NULL,
+       y = "Genes",
+       fill = "z-score") +
+  theme_minimal() +
+  theme(axis.title.y = element_text(),
+        axis.ticks.y = element_blank(),
+        #axis.text.y = element_blank(),
+        axis.text.x = element_text(angle = 60, vjust = 0.60),
+        #strip.text.x = element_blank(),
+        strip.background = element_blank(),
+        text = element_text(family = "inter"),
+        legend.position = "top",
+        panel.spacing = unit(0.5, "lines"))
+TOE_exp_long_zmean_simpl_heat
+```
+Looks good. I will be splitting this heatmap by gene, as I mentioned up at the top (i.e., one heatmap will be for one TOE-like gene, set up in three rows, one row for the potato/tomato/etuberosum orthologs for that gene). Let's do that here.
+```{r}
+# Define upcoming tibble names as a list, and the pattern used to detect them
+chr_patterns <- list(
+  potatoTOE_chr11_RAP3 = "11G",
+  potatoTOE_chr09_RAP1 = "09G",
+  potatoTOE_chr10      = "10G",
+  potatoTOE_chr06      = "06G",
+  potatoTOE_chr04      = "04G"
+)
+# Pass this list, TOE_exp_long_zmean_simpl, and the relevant command to purrr:map()
+potatoTOE_list <- purrr::map(
+  chr_patterns,
+  \(i) filter(TOE_exp_long_zmean_simpl, str_detect(Gene_ID, i))
+)
+# Unpack list into five desired tibbles
+list2env(potatoTOE_list, envir = .GlobalEnv)
+```
+
+
+
+# TOMATO: Expression data from Xue et al., 2023, which calculated FPKM from RNA-seq data from Li et al., 2020
+Xue et al., 2023: https://doi.org/10.1093/hr/uhad147
+Li et al., 2020: https://doi.org/10.1016/j.molp.2020.06.005
+Load in tomato (MicroTom) expression data, adjust as necessary, filter for TOE-like genes, filter for expression datasets to include for z-score calculation later on, convert to log2(FPKM+1), compute average expression per sampled tissues, calculate z-scores, and finally filter for expression datasets of interest (i.e., datasets that will be captured in heatmap).
+```{r}
+# Load in data
+microTom_exp <- read_xlsx("/mnt/gs21/scratch/stric132/StRAP3/StRAP3_tomato_etuberosum_ortholog_analysis_04.03.2026/RAP3_potato_tomato_etuberosum_Expression_comparison_04.10.2026/tomato_expression_Xue2023_04.10.2026/sulp.table1.xlsx",
+                          skip = 2,
+                          col_names = TRUE)
+microTom_exp <- microTom_exp[-1, ] # remove first row (Chinese data bank accession numbers)
+
+# Filter for TOE-like genes
+tomatoTOE_genes <- c("SolyMTch11g325040.1",
+                   "SolyMTch09g250130.1",
+                   "SolyMTch10g300400.1",
+                   "SolyMTch06g195050.1",
+                   "SolyMTch04g121290.1")
+tomatoTOE_exp <- microTom_exp |>
+  filter(`Transcript id` %in% tomatoTOE_genes)
+
+# Filter for expression datasets to consider for z-score calculation (first 61 columns)
+tomatoTOE_exp_subset <- tomatoTOE_exp |>
+  select(1:61)
+
+# Convert FPKM from chr to dbl,
+# then convert FPKM to log2(FPKM+1)
+tomatoTOE_exp_log2FPKM <- tomatoTOE_exp_subset |>
+  mutate(across(.cols = Root1_30Days:`Fruit3_Breaker+15`,
+                .fns = ~ as.numeric(.x))) |>
+  mutate(across(.cols = Root1_30Days:`Fruit3_Breaker+15`,
+                .fns = ~ log2(.x + 1)))
+
+# Compute an avg. log2FPKM expression value for each tissue (avg. of three biological replicates)
+# Pivot_longer()
+# Add Tissue_x_Condition column based on tissue/condition . . . will be used to group biological replicates together --> calculate average log2FPKM value for each gene in each Tissue_x_Condition. This will be used for Z-score calculation.
+# ONLY AFTER Z-SCORE CALCULATION, I can select the samples I want to preserve for the heatmap.
+long_tomatoTOE_exp <- tomatoTOE_exp_log2FPKM |>
+  pivot_longer(cols = Root1_30Days:`Fruit3_Breaker+15`,
+               names_to = "condition",
+               values_to = "log2FPKM")
+long_tomatoTOE_exp <- long_tomatoTOE_exp |>
+  mutate(Tissue_x_Condition = case_when(
+    str_detect(condition, "Root.*30") ~ "Root30DPG",
+    str_detect(condition, "Root.*45") ~ "Root45DPG",
+    str_detect(condition, "Root.*85") ~ "Root85DPG",
+    str_detect(condition, "Stem.*30") ~ "Stem30DPG",
+    str_detect(condition, "Stem.*45") ~ "Stem45DPG",
+    str_detect(condition, "Stem.*85") ~ "Stem85DPG",
+    str_detect(condition, "Leaf.*30") ~ "Leaf30DPG",
+    str_detect(condition, "Leaf.*45") ~ "Leaf45DPG",
+    str_detect(condition, "Leaf.*85") ~ "Leaf85DPG",
+    str_detect(condition, "bud") ~ "Flower Immature",
+    str_detect(condition, "Flower1|Flower2|Flower3") ~ "Flower Mature",
+    str_detect(condition, "Fruit.*10Days") ~ "Fruit10DPA",
+    str_detect(condition, "Fruit.*20Days") ~ "Fruit20DPA",
+    str_detect(condition, "Immature") ~ "Fruit Immature",
+    str_detect(condition, "Mature") ~ "Fruit Mature",
+    str_detect(condition, "Fruit_Breaker") ~ "Fruit Breaker",
+    str_detect(condition, "Fruit.*Breaker.*3") ~ "Fruit3DPB",
+    str_detect(condition, "Fruit.*Breaker.*7") ~ "Fruit7DPB",
+    str_detect(condition, "Fruit.*Breaker.*10") ~ "Fruit10DPB",
+    str_detect(condition, "Fruit.*Breaker.*15") ~ "Fruit15DPB"
+  ))
+
+# Compute mean FPKM across three bio reps for each Tissue_x_Condition
+avg_tomatoTOE_exp <- long_tomatoTOE_exp |>
+  group_by(`Transcript id`, Tissue_x_Condition) |>
+  mutate(bioreps.mean.log2FPKM = mean(log2FPKM)) |>
+  ungroup() |>
+  select(-c(condition, log2FPKM)) |> # remove unnecessary columns
+  distinct(`Transcript id`, Tissue_x_Condition, .keep_all = TRUE) # simplify
+
+# Compute mean exp val for each gene across Tissue_x_Condition
+mean_tomatoTOE_exp <- avg_tomatoTOE_exp |>
+  group_by(`Transcript id`) |>
+  mutate(mean = mean(bioreps.mean.log2FPKM)) |>
+  ungroup()
+
+# Now calculate z-scores
+# (i.e., how many standard deviations away from the mean expression the gene is expressed,
+# and in what direction: + means higher than average, - means lower than average, 0 is average)
+z_tomatoTOE_exp <- mean_tomatoTOE_exp |>
+  group_by(`Transcript id`) |>
+  mutate(z.score = (bioreps.mean.log2FPKM - mean)/sd(bioreps.mean.log2FPKM)) |>
+  ungroup() |>
+  select(`Transcript id`, Tissue_x_Condition, z.score) # simplify!
+
+# With z-scores calculated, check/clip outliers in data.
+quantile(z_tomatoTOE_exp$z.score, 0.95) # 95th percentile = 1.85
+z_tomatoTOE_exp <- z_tomatoTOE_exp %>% 
+  mutate(z.clipped = case_when(
+    z.score > 1.85 ~ 1.85,
+    z.score < -1.85 ~ -1.85,
+    T ~ z.score
+  ))
+
+# With z-scores clipped, filter for expression datasets of interest + rename entries
+z_tomatoTOE_exp_selected <- z_tomatoTOE_exp |>
+  filter(!str_detect(Tissue_x_Condition, "Root|30|85|DPA|Breaker|DPB")) |> # select datasets of interest for plotting in heatmap
+  mutate(Tissue = case_when(
+    str_detect(Tissue_x_Condition, "Stem") ~ "Stem",
+    str_detect(Tissue_x_Condition, "Leaf") ~ "Leaf",
+    T ~ Tissue_x_Condition
+  )) |> # Tissue column, in use for plotting
+  select(-Tissue_x_Condition, -z.score) |> # remove unnecessary columns
+  rename(Gene_ID = `Transcript id`)
+```
+
+Check data with a heatmap.
+```{r}
+# First, get symmetric limit of z.score data
+tomato_max_abs <- max(abs(z_tomatoTOE_exp_selected$z.clipped), na.rm = TRUE)
+
+# Plot
+z_tomatoTOE_exp_heat <- ggplot(z_tomatoTOE_exp_selected, aes(x = Tissue, y = Gene_ID)) +
+  geom_tile(aes(fill = z.clipped)) +
+  #facet_grid(.~ Tissue, scales = "free", space = "free") +
+  scale_fill_gradientn(colors = rev(brewer.pal(11, "RdBu")),
+                       values = rescale(c(-tomato_max_abs, 0, tomato_max_abs)),
+   limits = c(-tomato_max_abs, tomato_max_abs)) +
+  labs(x = NULL,
+       y = "Genes",
+       fill = "z-score") +
+  theme_minimal() +
+  theme(axis.title.y = element_text(),
+        axis.ticks.y = element_blank(),
+        #axis.text.y = element_blank(),
+        axis.text.x = element_text(angle = 60, vjust = 0.60),
+        #strip.text.x = element_blank(),
+        strip.background = element_blank(),
+        text = element_text(family = "inter"),
+        legend.position = "top",
+        panel.spacing = unit(0.5, "lines"))
+z_tomatoTOE_exp_heat
+```
+Looks good. When I do the whole heatmap later on, I will adds rows to the data table for "Stolon" and "Tuber" (values NA), and I will simply fill those tiles w/ gray.
+Split up data based on gene:
+```{r}
+# Define upcoming tibble names as a list, and the pattern used to detect them
+tomato_chr_patterns <- list(
+  tomatoTOE_chr11_AP2d = "11g",
+  tomatoTOE_chr09_TOE1 = "09g",
+  tomatoTOE_chr10      = "10g",
+  tomatoTOE_chr06      = "06g",
+  tomatoTOE_chr04      = "04g"
+)
+# Pass this list, TOE_exp_long_zmean_simpl, and the relevant command to purrr:map()
+tomatoTOE_list <- purrr::map(
+  tomato_chr_patterns,
+  \(i) filter(z_tomatoTOE_exp_selected, str_detect(Gene_ID, i))
+)
+# Unpack list into five desired tibbles
+list2env(tomatoTOE_list, envir = .GlobalEnv)
+```
+
+
+
+# COMBINE ORTHOLOGS --> Plot individual ortholog-specific heatmaps
+Now, I want to take these z-score expression data and combine them together based on orthologs (i.e., two StRAP3 orthologs together in the same data frame):
+```{r}
+# Combine data w/ bind_rows() + fill in missing data w/ complete()
+bind_and_complete <- function(potato, tomato) {
+  combined <- bind_rows(potato, tomato)
+  
+  combined |>
+    complete(Gene_ID,
+             Tissue = unique(combined$Tissue),
+             fill = list(z.clipped = NaN))
+}
+
+chr11TOE_RAP3_ortho_exp <- bind_and_complete(potatoTOE_chr11_RAP3,
+                                             tomatoTOE_chr11_AP2d)
+chr09TOE_RAP1_ortho_exp <- bind_and_complete(potatoTOE_chr09_RAP1,
+                                             tomatoTOE_chr09_TOE1)
+chr10TOE_ortho_exp <- bind_and_complete(potatoTOE_chr10,
+                                        tomatoTOE_chr10)
+chr06TOE_ortho_exp <- bind_and_complete(potatoTOE_chr06,
+                                        tomatoTOE_chr06)
+chr04TOE_ortho_exp <- bind_and_complete(potatoTOE_chr04,
+                                        tomatoTOE_chr04)
+```
+
+Now plot all of these as individual heatmaps. Perhaps I can combine them afterwards with patchwork(), or manually in Adobe Illustrator.
+NOTE: I will need to manually scale the z-score legend/coloration in the plot so that they are the same across all five. Check minimum and maximum.
+```{r}
+combined_exp <- bind_rows(chr11TOE_RAP3_ortho_exp,
+                          chr09TOE_RAP1_ortho_exp,
+                          chr10TOE_ortho_exp,
+                          chr06TOE_ortho_exp,
+                          chr04TOE_ortho_exp) |>
+  drop_na() # disregard NaN vals
+min(combined_exp$z.clipped) # Minimum is -1.39
+max(combined_exp$z.clipped) # Maximum is 1.85
+```
+So for these heatmaps, manually define the color range as between -1.85 and 1.85. This ~should~ also center everything at 0.
+
+```{r}
+# Plot: chr11TOE_RAP3
+chr11TOE_RAP3_ortho_exp_heat <- ggplot(chr11TOE_RAP3_ortho_exp, aes(x = Tissue, y = Gene_ID)) +
+  geom_tile(aes(fill = z.clipped)) +
+  #facet_grid(.~ Tissue, scales = "free", space = "free") +
+  scale_fill_gradientn(colors = rev(brewer.pal(11, "RdBu")),
+   na.value = "gray",
+   limits = c(-1.85, 1.85)) +
+  labs(x = NULL,
+       y = "Genes",
+       fill = "z-score") +
+  theme_minimal() +
+  theme(axis.title.y = element_text(),
+        axis.ticks.y = element_blank(),
+        #axis.text.y = element_blank(),
+        axis.text.x = element_text(angle = 60, vjust = 0.60),
+        #strip.text.x = element_blank(),
+        strip.background = element_blank(),
+        text = element_text(family = "inter"),
+        legend.position = "top",
+        panel.spacing = unit(0.5, "lines"))
+chr11TOE_RAP3_ortho_exp_heat
+```
+
+```{r}
+# Plot: chr09TOE_RAP1
+chr09TOE_RAP1_ortho_exp_heat <- ggplot(chr09TOE_RAP1_ortho_exp, aes(x = Tissue, y = Gene_ID)) +
+  geom_tile(aes(fill = z.clipped)) +
+  #facet_grid(.~ Tissue, scales = "free", space = "free") +
+  scale_fill_gradientn(colors = rev(brewer.pal(11, "RdBu")),
+   na.value = "gray",
+   limits = c(-1.85, 1.85)) +
+  labs(x = NULL,
+       y = "Genes",
+       fill = "z-score") +
+  theme_minimal() +
+  theme(axis.title.y = element_text(),
+        axis.ticks.y = element_blank(),
+        #axis.text.y = element_blank(),
+        axis.text.x = element_text(angle = 60, vjust = 0.60),
+        #strip.text.x = element_blank(),
+        strip.background = element_blank(),
+        text = element_text(family = "inter"),
+        legend.position = "top",
+        panel.spacing = unit(0.5, "lines"))
+chr09TOE_RAP1_ortho_exp_heat
+```
+
+```{r}
+# Plot: chr10TOE
+chr10TOE_ortho_exp_heat <- ggplot(chr10TOE_ortho_exp, aes(x = Tissue, y = Gene_ID)) +
+  geom_tile(aes(fill = z.clipped)) +
+  #facet_grid(.~ Tissue, scales = "free", space = "free") +
+  scale_fill_gradientn(colors = rev(brewer.pal(11, "RdBu")),
+   na.value = "gray",
+   limits = c(-1.85, 1.85)) +
+  labs(x = NULL,
+       y = "Genes",
+       fill = "z-score") +
+  theme_minimal() +
+  theme(axis.title.y = element_text(),
+        axis.ticks.y = element_blank(),
+        #axis.text.y = element_blank(),
+        axis.text.x = element_text(angle = 60, vjust = 0.60),
+        #strip.text.x = element_blank(),
+        strip.background = element_blank(),
+        text = element_text(family = "inter"),
+        legend.position = "top",
+        panel.spacing = unit(0.5, "lines"))
+chr10TOE_ortho_exp_heat
+```
+
+```{r}
+# Plot: chr06TOE
+chr06TOE_ortho_exp_heat <- ggplot(chr06TOE_ortho_exp, aes(x = Tissue, y = Gene_ID)) +
+  geom_tile(aes(fill = z.clipped)) +
+  #facet_grid(.~ Tissue, scales = "free", space = "free") +
+  scale_fill_gradientn(colors = rev(brewer.pal(11, "RdBu")),
+   na.value = "gray",
+   limits = c(-1.85, 1.85)) +
+  labs(x = NULL,
+       y = "Genes",
+       fill = "z-score") +
+  theme_minimal() +
+  theme(axis.title.y = element_text(),
+        axis.ticks.y = element_blank(),
+        #axis.text.y = element_blank(),
+        axis.text.x = element_text(angle = 60, vjust = 0.60),
+        #strip.text.x = element_blank(),
+        strip.background = element_blank(),
+        text = element_text(family = "inter"),
+        legend.position = "top",
+        panel.spacing = unit(0.5, "lines"))
+chr06TOE_ortho_exp_heat
+```
+
+```{r}
+# Plot: chr04TOE
+chr04TOE_ortho_exp_heat <- ggplot(chr04TOE_ortho_exp, aes(x = Tissue, y = Gene_ID)) +
+  geom_tile(aes(fill = z.clipped)) +
+  #facet_grid(.~ Tissue, scales = "free", space = "free") +
+  scale_fill_gradientn(colors = rev(brewer.pal(11, "RdBu")),
+   na.value = "gray",
+   limits = c(-1.85, 1.85)) +
+  labs(x = NULL,
+       y = "Genes",
+       fill = "z-score") +
+  theme_minimal() +
+  theme(axis.title.y = element_text(),
+        axis.ticks.y = element_blank(),
+        #axis.text.y = element_blank(),
+        axis.text.x = element_text(angle = 60, vjust = 0.60),
+        #strip.text.x = element_blank(),
+        strip.background = element_blank(),
+        text = element_text(family = "inter"),
+        legend.position = "top",
+        panel.spacing = unit(0.5, "lines"))
+chr04TOE_ortho_exp_heat
+```
+
+Save all these individual plots:
+```{r}
+ggsave(filename = paste0(out_dir, "chr11TOE_RAP3_ortho_exp_heat.svg"),
+       plot = chr11TOE_RAP3_ortho_exp_heat,
+       device = "svg")
+
+ggsave(filename = paste0(out_dir, "chr09TOE_RAP1_ortho_exp_heat.svg"),
+       plot = chr09TOE_RAP1_ortho_exp_heat,
+       device = "svg")
+
+ggsave(filename = paste0(out_dir, "chr10TOE_ortho_exp_heat.svg"),
+       plot = chr10TOE_ortho_exp_heat,
+       device = "svg")
+
+ggsave(filename = paste0(out_dir, "chr06TOE_ortho_exp_heat.svg"),
+       plot = chr06TOE_ortho_exp_heat,
+       device = "svg")
+
+ggsave(filename = paste0(out_dir, "chr04TOE_ortho_exp_heat.svg"),
+       plot = chr04TOE_ortho_exp_heat,
+       device = "svg")
+```
+
+

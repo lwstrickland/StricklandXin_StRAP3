@@ -1,0 +1,533 @@
+---
+title: "Investigate enriched GO terms in rap1 leaf & rap3 tuber up-DEGs"
+author: "Luke W. Strickland"
+date: "2026-12-13"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+Manually investigate enriched GO terms in *rap1* leaf & *rap3* tuber up-DEGs.
+
+# Packages
+Install `rrvgo` (reduces redundant GO terms, like REVIGO) & the *Arabidopsis* annotation package it will use. Only needs to be run once, so `eval=FALSE` skips this chunk when knitting.
+```{r, eval=FALSE}
+# install.packages("BiocManager") # only if BiocManager itself is not yet installed
+
+# `update = FALSE` leaves all other installed packages (e.g., clusterProfiler) at their current versions
+BiocManager::install(c("rrvgo", "org.At.tair.db"), update = FALSE)
+```
+
+```{r}
+library(tidyverse)
+library(rrvgo)
+# NOTE: org.At.tair.db is deliberately NOT loaded here. rrvgo finds it by name, and loading it would mask dplyr's select().
+```
+
+# Files
+```{r}
+# All enriched GO terms
+enrich_table <- read_tsv("/mnt/research/jjiang_plb/stric132/StRAP3/RNA-seq/FuncAnalysisDEGs/12.03.2026/GO_Enrich_results_significant.tsv",
+                         col_names = TRUE)
+
+# rap1 leaf: functionally annotated DEGs
+funcDEGs_rap1_leaf <- read_tsv("/mnt/research/jjiang_plb/stric132/StRAP3/RNA-seq/FuncAnalysisDEGs/12.03.2026/funcDEGS_rap1_leaf.tsv",
+                               col_names = TRUE)
+
+# rap3 tuber: functionally annotated DEGs
+funcDEGs_rap3_tuber <- read_tsv("/mnt/research/jjiang_plb/stric132/StRAP3/RNA-seq/FuncAnalysisDEGs/12.03.2026/funcDEGS_rap3_tuber.tsv",
+                               col_names = TRUE)
+```
+
+# Functions
+```{r}
+# Format a selected GO term, delivering a simple list of upregulated genes, functional annotations, and DEG info (from DESeq2)
+format_GOterm <- function(table, comparison, direction, ontology, term, funcanno) {
+  table |>
+    # `.env$argument` tells dplyr to use the function ARGUMENT of the same name as the table column.
+    filter(comparison == .env$comparison &
+           direction == .env$direction &
+           ontology == .env$ontology &
+           ID == term) |>
+    separate_wider_delim(cols = geneID,
+                         delim = "/",
+                         names_sep = "_") |>
+    select(contains("geneID")) |>
+    pivot_longer(cols = everything(),
+                 names_to = "order",
+                 values_to = "gene_ID") |>
+    distinct(gene_ID) |>
+    left_join(funcanno, by = "gene_ID")
+}
+
+# Group redundant GO terms from one enrichment test (one comparison x one direction x one ontology) using rrvgo.
+# Returns all of the test's enriched terms, plus the representative ("parent") term of the group each belongs to.
+reduce_GOterms <- function(table, comparison, direction, ontology, threshold = 0.5) {
+  # Enriched GO terms from the selected test
+  terms <- table |>
+    filter(comparison == .env$comparison &
+           direction == .env$direction &
+           ontology == .env$ontology) |>
+    select(ID, Description, GeneRatio, p.adjust, Count)
+
+  # Pairwise semantic similarity between GO terms ("Rel" = SimRel, REVIGO's default method)
+  sim_matrix <- calculateSimMatrix(terms$ID,
+                                   orgdb = "org.At.tair.db",
+                                   keytype = "TAIR",
+                                   ont = ontology,
+                                   method = "Rel")
+
+  # Cluster similar terms. The term with the highest score (i.e., lowest p.adjust) represents each group.
+  reduced <- reduceSimMatrix(sim_matrix,
+                             scores = setNames(-log10(terms$p.adjust), terms$ID),
+                             threshold = threshold,
+                             orgdb = "org.At.tair.db",
+                             keytype = "TAIR") |>
+    select(ID = go, parent, parentTerm)
+
+  # Add groups to the enrichment results
+  terms |>
+    left_join(reduced, by = "ID") |>
+    # rrvgo drops terms it cannot score (e.g., not used in Arabidopsis); keep these as their own representatives
+    mutate(parent = coalesce(parent, ID),
+           parentTerm = coalesce(parentTerm, Description)) |>
+    # Number of terms in each group & the group's best p.adjust (used only for sorting)
+    mutate(n_terms = n(),
+           best_padj = min(p.adjust),
+           .by = parent) |>
+    # Most significant groups first, with each group's terms kept together
+    arrange(best_padj, parent, p.adjust) |>
+    select(parent, parentTerm, n_terms, ID, Description, GeneRatio, p.adjust, Count)
+}
+
+# Dot plot of a `reps_...` object (same style as clusterProfiler::dotplot())
+# `landscape = TRUE` swaps the axes for a shorter, wider plot (GO terms on the x-axis, GeneRatio on the y-axis)
+plot_redGOterms <- function(reps, title = NULL, landscape = FALSE) {
+  dotplot <- reps |>
+    # GeneRatio is stored as text (e.g., "12/345"), so divide Count (12) by the number after the "/" (345)
+    mutate(GeneRatio = Count / as.numeric(str_remove(GeneRatio, ".*/")),
+           # Order terms by GeneRatio: lowest at bottom left, highest at top right
+           Description = fct_reorder(Description, GeneRatio)) |>
+    ggplot(aes(x = GeneRatio, y = Description, color = p.adjust, size = Count)) +
+    geom_point() +
+    # Red = most significant, blue = least (clusterProfiler's colors). Log scale, since p.adjust spans many orders of magnitude.
+    scale_color_gradient(low = "#e06663", high = "#327eba",
+                         trans = "log10",
+                         guide = guide_colorbar(reverse = TRUE)) +
+    scale_size(range = c(3, 8)) +
+    # Wrap long GO term descriptions onto multiple lines
+    scale_y_discrete(labels = \(x) str_wrap(x, width = 45)) +
+    labs(title = title, x = "GeneRatio", y = NULL) +
+    theme_bw(base_size = 12, base_family = "Helvetica")
+
+  if (landscape) {
+    dotplot <- dotplot +
+      coord_flip() +
+      # Angle the GO term labels so they do not overlap, & widen the left margin so the first label is not cut off
+      theme(axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1),
+            plot.margin = margin(t = 5, r = 5, b = 5, l = 80))
+  }
+
+  dotplot
+}
+```
+
+# Reduce redundant GO terms (rrvgo)
+Many enriched GO terms are near-duplicates of each other (e.g., parent & child terms containing mostly the same genes). `rrvgo` groups terms by semantic similarity, then picks the most significant term to represent each group.
+
+- **`threshold`:** 0-1; a **higher** value gives **fewer**, broader groups. rrvgo suggests 0.9 (large), 0.7 (medium, default), 0.5 (small), or 0.4 (tiny).
+
+## RAP1_leaf_up_BP
+```{r}
+# All enriched terms, labelled by group
+reduced_RAP1_leaf_up_BP <- reduce_GOterms(table = enrich_table,
+                              comparison = "RAP1_leaf",
+                              direction = "up",
+                              ontology = "BP")
+reduced_RAP1_leaf_up_BP
+
+# Simplified list: only the representative term of each group
+reps_RAP1_leaf_up_BP <- reduced_RAP1_leaf_up_BP |>
+  filter(ID == parent) |>
+  select(ID, Description, GeneRatio, p.adjust, Count)
+reps_RAP1_leaf_up_BP
+```
+
+```{r, fig.width=10, fig.height=8}
+# Dotplot (portrait)
+RAP1_leaf_up_BP_dotplot_portrait <- plot_redGOterms(reps_RAP1_leaf_up_BP,
+                               title = "RAP1_leaf (up): GO BP, reduced")
+RAP1_leaf_up_BP_dotplot_portrait
+```
+
+```{r, fig.width=12, fig.height=6}
+# Dotplot (landscape version)
+RAP1_leaf_up_BP_dotplot_landscape <- plot_redGOterms(reps_RAP1_leaf_up_BP,
+                               title = "RAP1_leaf (up): GO BP, reduced",
+                               landscape = TRUE)
+RAP1_leaf_up_BP_dotplot_landscape
+```
+
+## RAP3_tuber_up_BP
+```{r}
+# All enriched terms, labelled by group
+reduced_RAP3_tuber_up_BP <- reduce_GOterms(table = enrich_table,
+                              comparison = "RAP3_tuber",
+                              direction = "up",
+                              ontology = "BP")
+reduced_RAP3_tuber_up_BP
+
+# Simplified list: only the representative term of each group
+reps_RAP3_tuber_up_BP <- reduced_RAP3_tuber_up_BP |>
+  filter(ID == parent) |>
+  select(ID, Description, GeneRatio, p.adjust, Count)
+reps_RAP3_tuber_up_BP
+```
+
+```{r, fig.width=10, fig.height=8}
+# Dotplot (portrait)
+RAP3_tuber_up_BP_dotplot_portrait <- plot_redGOterms(reps_RAP3_tuber_up_BP,
+                               title = "RAP3_tuber (up): GO BP, reduced")
+RAP3_tuber_up_BP_dotplot_portrait
+```
+
+```{r, fig.width=12, fig.height=6}
+# Dotplot (landscape)
+RAP3_tuber_up_BP_dotplot_landscape <- plot_redGOterms(reps_RAP3_tuber_up_BP,
+                               title = "RAP3_tuber (up): GO BP, reduced",
+                               landscape = TRUE)
+RAP3_tuber_up_BP_dotplot_landscape
+```
+
+## RAP3_tuber_up_MF
+```{r}
+# All enriched terms, labelled by group
+reduced_RAP3_tuber_up_MF <- reduce_GOterms(table = enrich_table,
+                              comparison = "RAP3_tuber",
+                              direction = "up",
+                              ontology = "MF")
+reduced_RAP3_tuber_up_MF
+
+# Simplified list: only the representative term of each group
+reps_RAP3_tuber_up_MF <- reduced_RAP3_tuber_up_MF |>
+  filter(ID == parent) |>
+ select(ID, Description, GeneRatio, p.adjust, Count)
+reps_RAP3_tuber_up_MF
+```
+
+```{r, fig.width=10, fig.height=8}
+# Dotplot (portrait)
+RAP3_tuber_up_MF_dotplot_portrait <- plot_redGOterms(reps_RAP3_tuber_up_MF,
+                               title = "RAP3_tuber (up): GO MF, reduced")
+RAP3_tuber_up_MF_dotplot_portrait
+```
+
+```{r, fig.width=12, fig.height=6}
+# Dotplot (landscape)
+RAP3_tuber_up_MF_dotplot_landscape <- plot_redGOterms(reps_RAP3_tuber_up_MF,
+                               title = "RAP3_tuber (up): GO MF, reduced",
+                               landscape = TRUE)
+RAP3_tuber_up_MF_dotplot_landscape
+```
+
+## RAP3_tuber_up_CC
+```{r}
+# All enriched terms, labelled by group
+reduced_RAP3_tuber_up_CC <- reduce_GOterms(table = enrich_table,
+                              comparison = "RAP3_tuber",
+                              direction = "up",
+                              ontology = "CC")
+reduced_RAP3_tuber_up_CC
+
+# Simplified list: only the representative term of each group
+reps_RAP3_tuber_up_CC <- reduced_RAP3_tuber_up_CC |>
+  filter(ID == parent) |>
+  select(ID, Description, GeneRatio, p.adjust, Count)
+reps_RAP3_tuber_up_CC
+```
+
+```{r, fig.width=10, fig.height=8}
+# Dotplot (portrait)
+RAP3_tuber_up_CC_dotplot_portrait <- plot_redGOterms(reps_RAP3_tuber_up_CC,
+                               title = "RAP3_tuber (up): GO CC, reduced")
+RAP3_tuber_up_CC_dotplot_portrait
+```
+
+```{r, fig.width=12, fig.height=6}
+# Dotplot (landscape)
+RAP3_tuber_up_CC_dotplot_landscape <- plot_redGOterms(reps_RAP3_tuber_up_CC,
+                               title = "RAP3_tuber (up): GO CC, reduced",
+                               landscape = TRUE)
+RAP3_tuber_up_CC_dotplot_landscape
+```
+
+# Investigate genes in enriched categories
+## RAP3_tuber_up_BP
+### Response to oxidative stress (GO:0006979) (p.adj = 4.183007e-15)
+```{r}
+oxstress_GO_0006979_RAP3_tuber_up_BP <- format_GOterm(table = enrich_table,
+                                             comparison = "RAP3_tuber",
+                                             direction = "up",
+                                             ontology = "BP",
+                                             term = "GO:0006979",
+                                             funcanno = funcDEGs_rap3_tuber)
+oxstress_GO_0006979_RAP3_tuber_up_BP
+```
+
+### Cell wall organization or biogenesis (GO:0071554) (p.adj = 2.365533e-12)
+```{r}
+cellwall_GO_0071554_RAP3_tuber_up_BP <- format_GOterm(table = enrich_table,
+                                             comparison = "RAP3_tuber",
+                                             direction = "up",
+                                             ontology = "BP",
+                                             term = "GO:0071554",
+                                             funcanno = funcDEGs_rap3_tuber)
+cellwall_GO_0071554_RAP3_tuber_up_BP
+```
+
+### Photosynthesis (GO:0015979) (p.adj = 4.697076e-09)
+```{r}
+photosynthesis_GO_0015979_RAP3_tuber_up_BP <- format_GOterm(table = enrich_table,
+                                             comparison = "RAP3_tuber",
+                                             direction = "up",
+                                             ontology = "BP",
+                                             term = "GO:0015979",
+                                             funcanno = funcDEGs_rap3_tuber)
+photosynthesis_GO_0015979_RAP3_tuber_up_BP
+```
+
+### Defense response (GO:0006952) (p.adj = 4.362328e-06)
+```{r}
+defense_GO_0006952_RAP3_tuber_up_BP <- format_GOterm(table = enrich_table,
+                                             comparison = "RAP3_tuber",
+                                             direction = "up",
+                                             ontology = "BP",
+                                             term = "GO:0006952",
+                                             funcanno = funcDEGs_rap3_tuber)
+defense_GO_0006952_RAP3_tuber_up_BP
+```
+
+### Carbohydrate transport (GO:0008643) (p.adj = 2.370464e-03)
+```{r}
+carbs_GO_0008643_RAP3_tuber_up_BP <- format_GOterm(table = enrich_table,
+                                             comparison = "RAP3_tuber",
+                                             direction = "up",
+                                             ontology = "BP",
+                                             term = "GO:0008643",
+                                             funcanno = funcDEGs_rap3_tuber)
+carbs_GO_0008643_RAP3_tuber_up_BP
+```
+
+### Inorganic anion transport (GO:0015698) (p.adj = 0.001965059)
+```{r}
+inorganic_GO_0015698_RAP3_tuber_up_BP <- format_GOterm(table = enrich_table,
+                                             comparison = "RAP3_tuber",
+                                             direction = "up",
+                                             ontology = "BP",
+                                             term = "GO:0015698",
+                                             funcanno = funcDEGs_rap3_tuber)
+inorganic_GO_0015698_RAP3_tuber_up_BP
+```
+
+### Polysaccharide metabolic process (GO:0005976) (p.adj = 0.001965059)
+```{r}
+polysacc_GO_0005976_RAP3_tuber_up_BP <- format_GOterm(table = enrich_table,
+                                             comparison = "RAP3_tuber",
+                                             direction = "up",
+                                             ontology = "BP",
+                                             term = "GO:0005976",
+                                             funcanno = funcDEGs_rap3_tuber)
+polysacc_GO_0005976_RAP3_tuber_up_BP
+```
+
+# Save files
+Define output directory:
+```{r}
+out_dir <- "/mnt/research/jjiang_plb/stric132/StRAP3/RNA-seq/InvestigateEnrichedGOs/12.14.2026"
+```
+
+## Lists of (reduced) enriched GO terms
+### RAP1 leaf upregulated (BP)
+```{r}
+write_tsv(x = reps_RAP1_leaf_up_BP,
+          file = file.path(out_dir, "RAP1_leaf_up_BP.tsv"))
+```
+
+### RAP3 tuber upregulated (BP)
+```{r}
+write_tsv(x = reps_RAP3_tuber_up_BP,
+          file = file.path(out_dir, "RAP3_tuber_up_BP.tsv"))
+```
+
+### RAP3 tuber upregulated (MF)
+```{r}
+write_tsv(x = reps_RAP3_tuber_up_MF,
+          file = file.path(out_dir, "RAP3_tuber_up_MF.tsv"))
+```
+
+### RAP3 tuber upregulated (CC)
+```{r}
+write_tsv(x = reps_RAP3_tuber_up_CC,
+          file = file.path(out_dir, "RAP3_tuber_up_CC.tsv"))
+```
+
+## Dotplots
+### RAP1 leaf upregulated (BP)
+Portrait:
+```{r}
+ggsave(plot = RAP1_leaf_up_BP_dotplot_portrait,
+       filename = file.path(out_dir, "RAP1_leaf_up_BP_dotplot_portrait.svg"),
+       device = "svg",
+       width = 10,
+       height = 8)
+```
+
+Landscape:
+```{r}
+ggsave(plot = RAP1_leaf_up_BP_dotplot_landscape,
+       filename = file.path(out_dir, "RAP1_leaf_up_BP_dotplot_landscape.svg"),
+       device = "svg",
+       width = 12,
+       height = 6)
+```
+
+### RAP3 tuber upregulated (BP)
+Portrait:
+```{r}
+ggsave(plot = RAP3_tuber_up_BP_dotplot_portrait,
+       filename = file.path(out_dir, "RAP3_tuber_up_BP_dotplot_portrait.svg"),
+       device = "svg",
+       width = 10,
+       height = 10)
+```
+
+Landscape:
+```{r}
+ggsave(plot = RAP3_tuber_up_BP_dotplot_landscape,
+       filename = file.path(out_dir, "RAP3_tuber_up_BP_dotplot_landscape.svg"),
+       device = "svg",
+       width = 14,
+       height = 6)
+```
+
+### RAP3 tuber upregulated (MF)
+Portrait:
+```{r}
+ggsave(plot = RAP3_tuber_up_MF_dotplot_portrait,
+       filename = file.path(out_dir, "RAP3_tuber_up_MF_dotplot_portrait.svg"),
+       device = "svg",
+       width = 10,
+       height = 10)
+```
+
+Landscape:
+```{r}
+ggsave(plot = RAP3_tuber_up_MF_dotplot_landscape,
+       filename = file.path(out_dir, "RAP3_tuber_up_MF_dotplot_landscape.svg"),
+       device = "svg",
+       width = 14,
+       height = 6)
+```
+
+### RAP3 tuber upregulated (CC)
+Portrait:
+```{r}
+ggsave(plot = RAP3_tuber_up_CC_dotplot_portrait,
+       filename = file.path(out_dir, "RAP3_tuber_up_CC_dotplot_portrait.svg"),
+       device = "svg",
+       width = 10,
+       height = 8)
+```
+
+Landscape:
+```{r}
+ggsave(plot = RAP3_tuber_up_CC_dotplot_landscape,
+       filename = file.path(out_dir, "RAP3_tuber_up_CC_dotplot_landscape.svg"),
+       device = "svg",
+       width = 12,
+       height = 6)
+```
+
+## Dotplots as PDFs
+NOTE: do not load `showtext` in this script (or in the same R session). It draws all text as shapes, which makes the text in saved plots uneditable in Adobe Illustrator.
+
+### RAP1 leaf upregulated (BP)
+Portrait:
+```{r}
+ggsave(plot = RAP1_leaf_up_BP_dotplot_portrait,
+       filename = file.path(out_dir, "RAP1_leaf_up_BP_dotplot_portrait.pdf"),
+       device = "pdf",
+       width = 10,
+       height = 8)
+```
+
+Landscape:
+```{r}
+ggsave(plot = RAP1_leaf_up_BP_dotplot_landscape,
+       filename = file.path(out_dir, "RAP1_leaf_up_BP_dotplot_landscape.pdf"),
+       device = "pdf",
+       width = 12,
+       height = 6)
+```
+
+
+### RAP3 tuber upregulated (BP)
+Portrait:
+```{r}
+ggsave(plot = RAP3_tuber_up_BP_dotplot_portrait,
+       filename = file.path(out_dir, "RAP3_tuber_up_BP_dotplot_portrait.pdf"),
+       device = "pdf",
+       width = 10,
+       height = 10)
+```
+
+Landscape:
+```{r}
+ggsave(plot = RAP3_tuber_up_BP_dotplot_landscape,
+       filename = file.path(out_dir, "RAP3_tuber_up_BP_dotplot_landscape.pdf"),
+       device = "pdf",
+       width = 14,
+       height = 6)
+```
+
+
+### RAP3 tuber upregulated (MF)
+Portrait:
+```{r}
+ggsave(plot = RAP3_tuber_up_MF_dotplot_portrait,
+       filename = file.path(out_dir, "RAP3_tuber_up_MF_dotplot_portrait.pdf"),
+       device = "pdf",
+       width = 10,
+       height = 10)
+```
+
+Landscape:
+```{r}
+ggsave(plot = RAP3_tuber_up_MF_dotplot_landscape,
+       filename = file.path(out_dir, "RAP3_tuber_up_MF_dotplot_landscape.pdf"),
+       device = "pdf",
+       width = 14,
+       height = 6)
+```
+
+
+### RAP3 tuber upregulated (CC)
+Portrait:
+```{r}
+ggsave(plot = RAP3_tuber_up_CC_dotplot_portrait,
+       filename = file.path(out_dir, "RAP3_tuber_up_CC_dotplot_portrait.pdf"),
+       device = "pdf",
+       width = 10,
+       height = 8)
+```
+
+Landscape:
+```{r}
+ggsave(plot = RAP3_tuber_up_CC_dotplot_landscape,
+       filename = file.path(out_dir, "RAP3_tuber_up_CC_dotplot_landscape.pdf"),
+       device = "pdf",
+       width = 12,
+       height = 6)
+```

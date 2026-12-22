@@ -1,0 +1,35 @@
+#!/bin/bash --login
+
+#SBATCH --time=1:00:00
+#SBATCH --nodes=1
+#SBATCH --ntasks-per-node=1
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=10G
+#SBATCH --mail-user=stric132@msu.edu
+#SBATCH --output=%x-%j.SLURMout
+#SBATCH --job-name PairwiseAln_StRAP3TuberPromoterACR_SlAP2dLeafPromoterACR_04.30.2026 ##### modify this part to name your job
+
+# Module(s)
+module purge
+module load EMBOSS/6.6.0-foss-2023a
+
+# Prep directories/files
+cd /mnt/gs21/scratch/stric132/StRAP3/StRAP3_tomato_etuberosum_ortholog_analysis_04.03.2026/RAP3_CRE_Analysis_Potato_MicroTom_Etuberosum_04.17.2026/TuberPromoterACR_Analysis_04.17.2026/
+mkdir v2_PromoterACR_Potato.v.Tomato_DirectAlign_04.30.2026/ # where these analysis files will go
+cp PromoterACR_Potato.v.Tomato_DirectAlign_04.24.2026/PromoterACRs_Potato.v.Tomato_04.24.2026.fa v2_PromoterACR_Potato.v.Tomato_DirectAlign_04.30.2026/PromoterACRs_Potato.v.Tomato_04.30.2026.fa # copy FASTA file contaning ACR seqs over to new dir
+cd v2_PromoterACR_Potato.v.Tomato_DirectAlign_04.30.2026/ # go to new dir
+# It is easiest for EMBOSS Needle to handle two FASTA files separately . . . break the two seqs up here into two FASTA files
+head -n 2 PromoterACRs_Potato.v.Tomato_04.30.2026.fa > PotatoTuberPromoterACR_04.30.2026.fa # potato sequence
+cat PromoterACRs_Potato.v.Tomato_04.30.2026.fa | tail -n 2 > TomatoLeafPromoterACR_04.30.2026.fa # tomato sequence
+
+# Align w/ EMBOSS Needle (v6.6.0)
+needle -asequence TomatoLeafPromoterACR_04.30.2026.fa \
+-bsequence PotatoTuberPromoterACR_04.30.2026.fa \
+-gapopen 10.0 \
+-gapextend 0.5 \
+-outfile NeedleAlnPromoterACRs_Potato.v.Tomato_04.30.2026.aln \
+-aformat clustal
+
+
+
+

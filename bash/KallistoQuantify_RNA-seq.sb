@@ -1,0 +1,27 @@
+#!/bin/bash --login
+
+#SBATCH --partition=batch
+#SBATCH --time=12:00:00
+#SBATCH --nodes=1
+#SBATCH --ntasks-per-node=1
+#SBATCH --cpus-per-task=16
+#SBATCH --mem=50G
+#SBATCH --mail-user=stric132@msu.edu
+#SBATCH --mail-type=ALL
+#SBATCH --output=/mnt/home/stric132/JiangLab/StRAP3/scripts/bash/SLURMs/%x-%j.SLURMout
+
+module load kallisto/0.50.0-gompi-2023a # v0.50.0
+cd /mnt/gs21/scratch/stric132/SEQUENCINGDATA/StRAP1_StRAP3-KOs_Jan/11.23.2026/reads/
+
+# Use kallisto to quantify from paired-end RNA-seq reads
+for read1 in *_R1_001.fastq.gz; do
+  read2="${read1/R1/R2}"
+  sample="${read1%_S*_L*_R1_001.fastq.gz}"
+
+  echo "Sample: $sample | R1: $read1 | R2: $read2"
+
+  kallisto quant -i /mnt/gs21/scratch/stric132/genomes/potato/Janv1.1/annotation/hc_repr_models/jan_v1.1_hc.repr.cdna_KallistoIndex \
+  --rf-stranded --plaintext -t 16 \
+  -o "/mnt/research/jjiang_plb/stric132/StRAP3/RNA-seq/KallistoQuant/11.23.2026/${sample}.out" \
+  "$read1" "$read2"
+done

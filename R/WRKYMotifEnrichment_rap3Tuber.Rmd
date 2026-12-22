@@ -1,0 +1,175 @@
+---
+title: "Is a WRKY motif enriched in the promoters of genes upregulated in rap3 tubers?"
+author: "Luke W. Strickland"
+date: "2026-12-18"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+All Janv1.1 gene promoters (2kb upstream of TSS) were scanned for a single JASPAR WRKY motif w/ FIMO (see `FIMO_WRKY_All2kbPromoters_12.18.2026.sb`). Here, I test whether that motif is enriched in the promoters of genes upregulated in *rap3* tubers:
+
+1. Mark each promoter as having the motif (yes/no), and count how many times it occurs.
+2. **Fisher's exact test:** Are upregulated genes more likely to have at least one WRKY motif in their promoter?
+3. **10,000 random draws:** Do the promoters of upregulated genes have more total WRKY motifs than equally sized random sets of eligible genes?
+
+The gene universe is all genes eligible for DEG calling in *rap3* tubers (i.e., non-`NA` `padj` from DESeq2).
+
+# Packages
+```{r}
+library(tidyverse) # v2.0.0
+
+# Plot settings
+theme_set(theme_minimal(base_family = "Helvetica",
+                        base_size = 15))
+```
+
+# Files
+```{r}
+motif_dir <- "/mnt/research/jjiang_plb/stric132/StRAP3/RNA-seq/DEGs_MotifEnrichment/12.08.2026"
+DEG_dir <- "/mnt/research/jjiang_plb/stric132/StRAP3/RNA-seq/DEGs/12.03.2026"
+```
+
+## FIMO results
+One row per motif hit. Sequence names look like `<gene ID>::<promoter coordinates>`, so strip off the coordinates to get gene IDs.
+```{r}
+fimo <- read_tsv(file.path(motif_dir, "FIMO/12.18.2026/WRKY_All2kbPromoters/fimo.tsv"),
+                 comment = "#") |> # FIMO adds a few comment lines at the end of the file
+  mutate(gene_ID = str_remove(sequence_name, "::.*"))
+fimo
+```
+
+## All genes whose promoters were scanned
+Pulled from the FASTA headers. This is needed because FIMO only reports promoters *with* a hit.
+```{r}
+scanned_genes <- read_lines(file.path(motif_dir, "Promoters_2kb/All_2kbPromoters_12.17.2026.fa")) |>
+  str_subset("^>") |> # keep only header lines
+  str_remove("^>") |>
+  str_remove("::.*") # strip promoter coordinates
+length(scanned_genes) # should be 35,980
+```
+
+## Genes upregulated in *rap3* tubers
+```{r}
+rap3_tuber_up <- read_tsv(file.path(DEG_dir, "RAP3_ko_tuber_results.tsv")) |>
+  filter(log2FoldChange > 0)
+nrow(rap3_tuber_up) # should be 2,057
+```
+
+## Eligible genes (gene universe)
+```{r}
+rap3_tuber_elig_genes <- read_tsv(file.path(DEG_dir, "RAP3_ko_tuber_elig_genes.tsv"),
+                                  col_names = "gene_ID")
+nrow(rap3_tuber_elig_genes)
+```
+
+# 1. Mark promoters as having WRKY motif (yes/no) + count motifs
+```{r}
+# Number of motif hits per promoter (only includes promoters w/ at least one hit)
+hits_per_gene <- fimo |>
+  count(gene_ID, name = "n_motifs")
+
+# One row per gene in the universe
+promoters <- rap3_tuber_elig_genes |>
+  filter(gene_ID %in% scanned_genes) |> # drops any of the 5 contig genes w/o a promoter sequence
+  left_join(hits_per_gene, by = "gene_ID") |>
+  mutate(n_motifs = replace_na(n_motifs, 0), # not in FIMO results = 0 motifs
+         has_motif = n_motifs > 0,
+         upregulated = gene_ID %in% rap3_tuber_up$gene_ID)
+promoters
+```
+
+Summarize upregulated vs. non-upregulated genes:
+```{r}
+promoters |>
+  group_by(upregulated) |>
+  summarize(n_genes = n(),
+            n_with_motif = sum(has_motif),
+            perc_with_motif = 100 * mean(has_motif),
+            total_motifs = sum(n_motifs),
+            mean_motifs_per_gene = mean(n_motifs))
+```
+
+# 2. Fisher's exact test
+```{r}
+# Fisher's exact set-up:
+up_motif <- sum(promoters$upregulated & promoters$has_motif) # upregulated AND has WRKY motif (1035)
+up_only <- sum(promoters$upregulated & !promoters$has_motif) # upregulated, but NO WRKY motif (1022)
+motif_only <- sum(!promoters$upregulated & promoters$has_motif) # has WRKY motif, but NOT upregulated (9326)
+neither <- sum(!promoters$upregulated & !promoters$has_motif) # neither (15246)
+
+# Create matrix
+fisher_matrix <- matrix(c(up_motif, up_only, motif_only, neither),
+                        nrow = 2,
+                        byrow = TRUE,
+                        dimnames = list(Upregulated = c("Yes", "No"),
+                                        WRKY_motif = c("Yes", "No")))
+fisher_matrix
+
+# Fisher's exact test (greater = is the motif *enriched* in upregulated genes?)
+fisher_res <- fisher.test(fisher_matrix, alternative = "greater")
+fisher_res
+```
+
+# 3. 10,000 random draws
+Each draw: randomly pick the same number of genes as there are upregulated genes, then add up the WRKY motifs in their promoters. Genes are drawn from *all* eligible genes (including the upregulated ones), so this uses the same gene universe as the Fisher's exact test.
+```{r}
+# This step involves random sampling, so set seed to make it reproducible
+set.seed(904)
+n_draws <- 10000
+
+# Total WRKY motifs in promoters of upregulated genes
+up_motif_counts <- promoters |> filter(upregulated) |> pull(n_motifs)
+observed <- sum(up_motif_counts) # 1489
+
+# Total WRKY motifs in each of 10,000 randomly pulled sets of eligible genes
+random_totals <- replicate(n_draws, sum(sample(promoters$n_motifs, size = length(up_motif_counts))))
+```
+
+Empirical p-value: how often does a random set have at least as many motifs as the upregulated genes? (1 is added to top and bottom so that the p-value can never be exactly 0.)
+```{r}
+empirical_p <- (sum(random_totals >= observed) + 1) / (n_draws + 1)
+fold_enrichment <- observed / mean(random_totals)
+
+message("WRKY motifs in promoters of upregulated genes: ", observed)
+message("Mean WRKY motifs across random sets: ", round(mean(random_totals), 1))
+message("Fold enrichment: ", round(fold_enrichment, 2))
+message("Empirical p-value: ", signif(empirical_p, 3))
+```
+
+## Plot histogram
+Gray = random sets of eligible genes; red line = upregulated genes.
+```{r}
+random_draws_p <- ggplot(tibble(total_motifs = random_totals), aes(x = total_motifs)) +
+  geom_histogram(bins = 50, fill = "gray70", color = "white") +
+  geom_vline(xintercept = observed, color = "firebrick", linewidth = 1) +
+  labs(x = "Total WRKY motifs in promoters",
+       y = "Number of random gene sets",
+       subtitle = paste0("Red line: rap3 tuber upregulated genes (", observed, " motifs)\n",
+                         "Fold enrichment = ", round(fold_enrichment, 2),
+                         ", empirical p = ", signif(empirical_p, 3)))
+random_draws_p
+```
+
+# Save files
+```{r}
+out_dir <- file.path(motif_dir, "FIMO/12.18.2026/WRKYMotifEnrichment_rap3Tuber")
+dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
+
+# Table: every gene in universe, w/ motif yes/no + number of motifs
+write_tsv(promoters,
+          file.path(out_dir, "WRKYMotifs_perPromoter_12.18.2026.tsv"),
+          col_names = TRUE)
+
+# Histogram: PDF
+ggsave(plot = random_draws_p,
+       filename = file.path(out_dir, "WRKYMotif_RandomDraws_12.18.2026.pdf"),
+       device = "pdf", width = 7, height = 5)
+
+# Histogram: SVG
+ggsave(plot = random_draws_p,
+       filename = file.path(out_dir, "WRKYMotif_RandomDraws_12.18.2026.svg"),
+       device = "svg", width = 7, height = 5)
+```

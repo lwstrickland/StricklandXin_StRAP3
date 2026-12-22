@@ -1,0 +1,60 @@
+#!/bin/bash --login
+
+#SBATCH --time=12:00:00
+#SBATCH --nodes=1
+#SBATCH --ntasks-per-node=1
+#SBATCH --cpus-per-task=20
+#SBATCH --mem=200G
+#SBATCH --mail-user=stric132@msu.edu
+#SBATCH --output=%x-%j.SLURMout
+#SBATCH --job-name process_Otava_leaf_MH-seq_data_for_motif_analysis_01.26.2026 ##### modify this part to name your job
+
+source /mnt/home/stric132/miniconda3/etc/profile.d/conda.sh
+conda activate mhseq
+
+#############################################################################################################################
+# 1) Map full Otava leaf MH-seq data (post organellar genome filtering, not subsetted to match coverage of leaf MH-seq data)
+#############################################################################################################################
+# Results files will go in this directory:
+mkdir /mnt/gs21/scratch/stric132/Otava_ASE/ASCA/DiffBind_08.07.2025/leaf/seq_data_process/seq_data_process_01.26.2026/
+# Align two Otava leaf bio rep fastqs individually, then merge the resulting BEDs
+cd /mnt/gs21/scratch/stric132/Otava_ASE/ASCA/DiffBind_08.07.2025/leaf/seq_data_process/
+bowtie2 --threads 20 --end-to-end --very-sensitive -x /mnt/gs21/scratch/stric132/Otava_MH-seq/06.05.2025_Otava_MH-seq/reprocess_data_06.11.2025/aln_indices/Otava_complete_genome_mod.fa -U OYL_1.del.chl.mito.fastq.gz -S seq_data_process_01.26.2026/OYL_1.aln.sam # num reads in FASTQ: 32,367,096
+cd /mnt/gs21/scratch/stric132/Otava_ASE/ASCA/DiffBind_08.07.2025/leaf/seq_data_process/seq_data_process_01.26.2026/
+samtools view -b -o OYL_1.aln.bam OYL_1.aln.sam # convert SAM to BAM
+picard SortSam -I OYL_1.aln.bam -O OYL_1.aln.sorted.bam --SORT_ORDER coordinate --VALIDATION_STRINGENCY SILENT # sort BAM based on coordinate
+samtools view -h -F 4 -b -o OYL_1.aln.sorted.mapped.bam OYL_1.aln.sorted.bam # filter out unmapped reads
+samtools view -q 1 -b -o OYL_1.aln.sorted.mapped.uniq.bam OYL_1.aln.sorted.mapped.bam # select uniquely mapped reads
+bedtools bamtobed -i OYL_1.aln.sorted.mapped.uniq.bam > OYL_1.aln.sorted.mapped.uniq.bed # convert BAM to BED
+grep -v "UA" OYL_1.aln.sorted.mapped.uniq.bed > OYL_1.aln.sorted.mapped.uniq.chrs.bed # remove alignments to "UA" contigs, only retaining reads mapping to 48 Otava chromosomes
+
+cd /mnt/gs21/scratch/stric132/Otava_ASE/ASCA/DiffBind_08.07.2025/leaf/seq_data_process/
+bowtie2 --threads 20 --end-to-end --very-sensitive -x /mnt/gs21/scratch/stric132/Otava_MH-seq/06.05.2025_Otava_MH-seq/reprocess_data_06.11.2025/aln_indices/Otava_complete_genome_mod.fa -U OYL_2.del.chl.mito.fastq.gz -S seq_data_process_01.26.2026/OYL_2.aln.sam # num reads is FASTQ: 50,721,641
+cd /mnt/gs21/scratch/stric132/Otava_ASE/ASCA/DiffBind_08.07.2025/leaf/seq_data_process/seq_data_process_01.26.2026/
+samtools view -b -o OYL_2.aln.bam OYL_2.aln.sam # convert SAM to BAM
+picard SortSam -I OYL_2.aln.bam -O OYL_2.aln.sorted.bam --SORT_ORDER coordinate --VALIDATION_STRINGENCY SILENT # sort BAM based on coordinate
+samtools view -h -F 4 -b -o OYL_2.aln.sorted.mapped.bam OYL_2.aln.sorted.bam # filter out unmapped reads
+samtools view -q 1 -b -o OYL_2.aln.sorted.mapped.uniq.bam OYL_2.aln.sorted.mapped.bam # select uniquely mapped reads
+bedtools bamtobed -i OYL_2.aln.sorted.mapped.uniq.bam > OYL_2.aln.sorted.mapped.uniq.bed # convert BAM to BED
+grep -v "UA" OYL_2.aln.sorted.mapped.uniq.bed > OYL_2.aln.sorted.mapped.uniq.chrs.bed # remove alignments to "UA" contigs, only retaining reads mapping to 48 Otava chromosomes
+
+# Then, concatenate these two BED files together (input for F-seq2)
+cat OYL_1.aln.sorted.mapped.uniq.chrs.bed OYL_2.aln.sorted.mapped.uniq.chrs.bed | sort > OYL_1+2.aln.sorted.mapped.uniq.chrs.bed
+
+################################################################################################################
+# 2) Generate control data with wgsim --> same mapping pipeline as above --> use to call peaks (next step)
+################################################################################################################
+mkdir /mnt/gs21/scratch/stric132/Otava_ASE/ASCA/DiffBind_08.07.2025/control_data_process_for_Fseq2/control_data_process_for_leaf_01.26.2026/
+cd /mnt/gs21/scratch/stric132/Otava_ASE/ASCA/DiffBind_08.07.2025/control_data_process_for_Fseq2/control_data_process_for_leaf_01.26.2026/
+# Generate 83,088,737 reads (same number as mapped from full Otava leaf MH-seq data (reps 1+2 combined) after organellar genome filtering) using wgsim
+wgsim -N 83088737 -1 100 -2 100 -S 1 -r 0 -d 0 -s 2 -e 0 -X 0 -R 0 /mnt/home/stric132/JiangLab/genomes/Otava/Otava_complete_genome_mod.fa Otava_ctrl_reads.fastq Otava_ctrl_reads_rm.fastq
+rm Otava_ctrl_reads_rm.fastq # delete mate pair, as my MH-seq data is single-end . . . I do not require paired-end control data
+gzip Otava_ctrl_reads.fastq # compress
+# Take Otava control reads through mapping (using parameters '--end-to-end' (default behavior for bowtie2) and '--very-sensitive') and processing pipeline
+bowtie2 --threads 20 --end-to-end --very-sensitive -x /mnt/gs21/scratch/stric132/Otava_MH-seq/06.05.2025_Otava_MH-seq/reprocess_data_06.11.2025/aln_indices/Otava_complete_genome_mod.fa -U Otava_ctrl_reads.fastq.gz -S Otava_ctrl.aln.sam
+samtools view -b -o Otava_ctrl.aln.bam Otava_ctrl.aln.sam # convert SAM to BAM
+picard SortSam -I Otava_ctrl.aln.bam -O Otava_ctrl.aln.sorted.bam --SORT_ORDER coordinate --VALIDATION_STRINGENCY SILENT # sort BAM based on coordinate
+samtools view -h -F 4 -b -o Otava_ctrl.aln.sorted.mapped.bam Otava_ctrl.aln.sorted.bam # filter out unmapped reads
+samtools view -q 1 -b -o Otava_ctrl.aln.sorted.mapped.uniq.bam Otava_ctrl.aln.sorted.mapped.bam # select uniquely mapped reads
+bedtools bamtobed -i Otava_ctrl.aln.sorted.mapped.uniq.bam > Otava_ctrl.aln.sorted.mapped.uniq.bed # convert BAM to BED
+grep -v "UA" Otava_ctrl.aln.sorted.mapped.uniq.bed > Otava_ctrl.aln.sorted.mapped.uniq.chrs.bed # remove alignments to "UA" contigs, only retaining reads mapping to 48 Otava chromosomes

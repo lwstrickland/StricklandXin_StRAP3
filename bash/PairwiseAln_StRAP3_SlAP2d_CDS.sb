@@ -1,0 +1,33 @@
+#!/bin/bash --login
+
+#SBATCH --time=1:00:00
+#SBATCH --nodes=1
+#SBATCH --ntasks-per-node=1
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=10G
+#SBATCH --mail-user=stric132@msu.edu
+#SBATCH --output=%x-%j.SLURMout
+#SBATCH --job-name PairwiseAln_StRAP3_SlAP2d_CDS_05.01.2026 ##### modify this part to name your job
+
+# Module(s)
+module purge
+module load SeqKit/2.3.1
+module load EMBOSS/6.6.0-foss-2023a
+
+# Prep directories/files
+mkdir /mnt/gs21/scratch/stric132/StRAP3/StRAP3_tomato_etuberosum_ortholog_analysis_04.03.2026/RAP3Ortho_AlignCDS_04.27.2026/v2_RAP3Ortho_AlignCDS_05.01.2026/
+cd /mnt/gs21/scratch/stric132/StRAP3/StRAP3_tomato_etuberosum_ortholog_analysis_04.03.2026/RAP3Ortho_AlignCDS_04.27.2026/
+cp StRAP3_CDS.fa v2_RAP3Ortho_AlignCDS_05.01.2026/StRAP3_CDS.fa # copy over StRAP3 CDS
+cd v2_RAP3Ortho_AlignCDS_05.01.2026/
+zcat /mnt/gs21/scratch/stric132/genomes/M82_tomato_04.20.2026/annotation/SollycM82_v1.hc_gene_models.repr.cds.fa.gz | seqkit grep -p "SollycM82_v1.11G026730.1" > SlAP2d_CDS.fa
+
+# Align w/ EMBOSS Needle (v6.6.0)
+needle -asequence SlAP2d_CDS.fa \
+-bsequence StRAP3_CDS.fa \
+-gapopen 10.0 \
+-gapextend 0.5 \
+-outfile NeedleAln_StRAP3.v.SlAP2d_05.01.2026.needle
+
+
+
+

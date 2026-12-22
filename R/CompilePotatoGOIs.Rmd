@@ -1,0 +1,178 @@
+---
+title: "Compile simplified list of potato GOIs"
+author: "Luke W. Strickland"
+date: "2026-12-10"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+Create a simplified list of potato genes of interest for my *rap3* DEG analysis. This will be shared amongst the group (Jiming/Haoyang/Yuan), and Yuan will take a look at her scRNA-seq data to check expression of these genes & perhaps co-expression w/ *StRAP3* in her dataset.
+
+# Packages
+```{r}
+library(tidyverse)
+library(readxl)
+```
+
+# Files
+## DMv6.1 functional annotation
+```{r}
+DM_funcanno <- read_tsv(file = "/mnt/gs21/scratch/stric132/genomes/potato/DMv6.1/annotation/DM_1-3_516_R44_potato.v6.1.working_models.func_anno.txt", col_names = c("DM_ID", "description")) |>
+  mutate(DM_ID = str_remove(DM_ID, "\\.[^.]*$"))
+```
+
+## List of known/proposed potato tuberization genes (Excel)
+```{r}
+tuberization_genes <- read_xlsx("/mnt/home/stric132/JiangLab/StRAP3/Experiments/RNA-seq_DEG_Analysis/PotatoGOIs/potato_tuberization_genes_DMv6.1.xlsx",
+                                col_names = TRUE) |>
+  rename("gene" = "GeneName",
+         "DM_ID" = "DMv6.1_ID",
+         "Jan_ID" = "Janv1.1_ID") |>
+  select(gene, DM_ID, Jan_ID) |>
+  # Omit the "StSWEET11-like" genes, since the SWEETs list below has the same DM IDs with their exact names (SWEET11c, SWEET11d, & SWEET12f)
+  filter(gene != "StSWEET11-like") |>
+  mutate(across(.cols = c(DM_ID, Jan_ID),
+                .fns = ~ str_remove(.x, "\\.[^.]*$")))
+```
+
+## SWEETs list (from Eva Farre)
+```{r}
+sweets <- read_csv("/mnt/home/stric132/JiangLab/StRAP3/Experiments/RNA-seq_DEG_Analysis/PotatoGOIs/Lauschke_Kuehn_2024_SWEETs.csv",
+                   col_names = c("gene", "XP", "locus", "DM_ID")) |>
+  mutate(DM_ID = str_remove(DM_ID, "\\.[^.]*$"))
+```
+
+## Carbohydrate-related genes (from Eva Farre)
+DMv6.1 gene IDs do not have an isoform identifier, so these will have to be stripped from the others lists of genes to make it consistent.
+```{r}
+carbs <-  read_csv("/mnt/home/stric132/JiangLab/StRAP3/Experiments/RNA-seq_DEG_Analysis/PotatoGOIs/Carbohydrate_DM_Genes_FuncAnnot_Abbr_B.csv",
+                   col_names = c("DM_ID", "description", "Syntelog", "Enzyme", "gene")) |>
+  slice(-1) |>
+  select(-Syntelog)
+carbs
+```
+
+## Ortholog mapping between DMv6.1 and Janv1.1
+```{r}
+orthos <- read_tsv("/mnt/ufs18/rs-038/jjiang_plb/stric132/StRAP3/RNA-seq/GENESPACE_DMv6.1_Janv1.1/11.30.2026/syntenicHits/DMv6.1_vs_Janv1.1.synHits.txt",
+                   col_names = TRUE) |>
+  # Keep only gene pairs in the same orthogroup (synHits also includes non-orthologous syntenic hits, e.g. neighboring tandem genes)
+  filter(sameOG) |>
+  rename("DM_ID" = "id1",
+         "Jan_ID" = "id2") |>
+  select(DM_ID, Jan_ID) |>
+  mutate_all(.funs = ~ str_remove(.x, "\\.[^.]*$"))
+orthos
+```
+
+## List of *rap3* tuber DEGs
+```{r}
+rap3_tuber_DEGs <- read_tsv("/mnt/research/jjiang_plb/stric132/StRAP3/RNA-seq/DEGs/12.03.2026/RAP3_ko_tuber_results.tsv",
+                            col_names = TRUE) |>
+  mutate(gene_ID = str_remove(gene_ID, "\\.[^.]*$"))
+rap3_tuber_DEGs
+```
+
+
+# Compile gene list
+## Get DM & Jan IDs for every gene of interest
+The tuberization gene list already has Jan IDs. The SWEET & carbohydrate lists only have DM IDs, so their Jan IDs are looked up in the GENESPACE ortholog map.
+```{r}
+# Tuberization genes: already have both IDs
+tuberization_ids <- tuberization_genes |>
+  select(DM_ID, Jan_ID)
+
+# SWEETs + carbohydrate genes: stack the two lists, then add Jan IDs from the ortholog map
+# left_join() keeps DM genes without a Jan match (Jan_ID will be NA)
+# "many-to-many" allows repeated IDs in both tables, since we want to keep duplicates for now
+sweet_carb_ids <- bind_rows(sweets, carbs) |>
+  select(DM_ID) |>
+  left_join(orthos, by = "DM_ID", relationship = "many-to-many")
+```
+
+## Combine lists, add descriptions, & flag duplicates
+```{r}
+# The annotation has one row per isoform, so keep only the first description listed for each gene (one functional annotation per gene)
+DM_descriptions <- DM_funcanno |>
+  distinct(DM_ID, .keep_all = TRUE)
+
+potato_GOIs <- bind_rows(tuberization_ids, sweet_carb_ids) |>
+  # Add the DM functional annotation
+  left_join(DM_descriptions, by = "DM_ID") |>
+  # Flag rows where the DM_ID and/or Jan_ID appears more than once in the list
+  # (missing Jan IDs are not counted as duplicates of each other)
+  mutate(DM_repeated = DM_ID %in% DM_ID[duplicated(DM_ID)],
+         Jan_repeated = !is.na(Jan_ID) & Jan_ID %in% Jan_ID[duplicated(Jan_ID)],
+         is_duplicate = if_else(DM_repeated | Jan_repeated, "yes", "no")) |>
+  # Sort so that duplicates sit next to each other, then keep only the final columns
+  arrange(DM_ID, Jan_ID) |>
+  select(DM_ID, Jan_ID, description, is_duplicate)
+potato_GOIs
+```
+
+## Add in gene names where possible.
+```{r}
+# Stack the gene names from all three lists
+gene_names <- bind_rows(tuberization_genes, sweets, carbs) |>
+  select(DM_ID, gene) |>
+  # Remove repeated entries of the same gene & name
+  distinct() |>
+  # If a DM gene has more than one name, combine them into one cell (e.g., "SWEET17a; SWEET17b")
+  group_by(DM_ID) |>
+  summarize(gene = paste(gene, collapse = "; "))
+
+# Add the gene names to the final list by matching DM IDs
+potato_GOIs <- potato_GOIs |>
+  left_join(gene_names, by = "DM_ID") |>
+  select(DM_ID, Jan_ID, gene, description, is_duplicate)
+potato_GOIs
+```
+
+Now create a deduplicated version of this potato GOIs list:
+```{r}
+potato_GOIs_dedup <- potato_GOIs |>
+  distinct(DM_ID, .keep_all = TRUE) |>
+  select(-is_duplicate)
+```
+
+# Overlaps with DEGs?
+I would also like to filter these genes for DEGs in *rap3* tubers, including relevant information with regards to the DEG analysis:
+```{r}
+potato_GOIs_tuberDEG <- potato_GOIs |>
+  filter(Jan_ID %in% rap3_tuber_DEGs$gene_ID) |>
+  left_join(rap3_tuber_DEGs, join_by("Jan_ID" == "gene_ID")) |>
+  mutate(DE_direction = if_else(log2FoldChange > 0, "upregulated", "downregulated")) |>
+  select(DM_ID, Jan_ID, gene, description, DE_direction, log2FoldChange, padj)
+```
+
+
+# Save gene lists
+I will save two versions: one as-is (with DM_ID duplicates retained), and one that was deduplicated. I will share the deduplicated version with the group, since it will be simpler.
+
+## Potato GOIs: Duplicates retained
+```{r}
+write_tsv(x = potato_GOIs,
+          file = "/mnt/home/stric132/JiangLab/StRAP3/Experiments/RNA-seq_DEG_Analysis/PotatoGOIs/potatoGOIs_12.10.2026.tsv",
+          col_names = TRUE)
+```
+
+## Potato GOIs: Duplicates removed
+```{r}
+write_tsv(x = potato_GOIs_dedup,
+          file = "/mnt/home/stric132/JiangLab/StRAP3/Experiments/RNA-seq_DEG_Analysis/PotatoGOIs/potatoGOIs_dedup_12.10.2026.tsv",
+          col_names = TRUE)
+```
+
+## List of potato GOIs overlapped with *rap3* tuber DEGs
+```{r}
+write_tsv(x = potato_GOIs_tuberDEG,
+          file = "/mnt/home/stric132/JiangLab/StRAP3/Experiments/RNA-seq_DEG_Analysis/PotatoGOIs/rap3_TuberDEGs_potatoGOIs_12.10.2026.tsv",
+          col_names = TRUE)
+```
+
+
+
+

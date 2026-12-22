@@ -1,0 +1,55 @@
+---
+title: "GENESPACE - DMv6.1 vs. Janv1.1"
+author: "Luke W. Strickland"
+date: "2026-11-30"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+Identify syntenic orthologs between DMv6.1 & Janv1.1 to enable easy lookup of differentially expressed genes (DEGs) & other genes of interest in Janv1.1 via their more well-known DMv6.1 counterparts.
+
+# Load modules for necessary packages (OrthoFinder, Diamond)
+```{r}
+source(file.path(Sys.getenv("LMOD_PKG"), "init/R"))
+module("load", "OrthoFinder/2.5.5-foss-2023a")
+module("load", "DIAMOND/2.1.8-GCC-12.3.0")
+```
+
+# Install GENESPACE (if not already installed)
+```{r}
+# devtools::install_github("jtlovell/GENESPACE") # takes a while, installs/updates some dependencies
+# Load some other dependencies
+library(Biostrings)
+library(rtracklayer)
+
+library(GENESPACE)
+help(package = "GENESPACE")
+library(ggplot2)
+```
+
+# Set up GENESPACE run: Set directories & parse_annotations()
+```{r}
+genome_data <- "/mnt/research/jjiang_plb/stric132/StRAP3/RNA-seq/GENESPACE_DMv6.1_Janv1.1/11.30.2026/Genomes" # location of genome annotations: gzipped gff3 and pep.fa annotations
+workdir <- "/mnt/research/jjiang_plb/stric132/StRAP3/RNA-seq/GENESPACE_DMv6.1_Janv1.1/11.30.2026" # set working directory
+path2mcscanx <- "/mnt/ffs24/home/stric132/software/MCScanX-master/" # path to MCScanX
+
+# Use parse_annotations() to format annotations correctly for GENESPACE
+## Potato: Diploids
+### DMv6.1
+parsedPaths <- parse_annotations(rawGenomeRepo = genome_data, genomeDirs = "potato_DMv6.1", genomeIDs = "DMv6.1", headerEntryIndex = 1, gffIdColumn = "ID", genespaceWd = workdir) # good
+### Janv1.1
+parsedPaths <- parse_annotations(rawGenomeRepo = genome_data, genomeDirs = "potato_Janv1.1", genomeIDs = "Janv1.1", headerEntryIndex = 1, gffIdColumn = "ID", genespaceWd = workdir) # good
+```
+
+# Initialize & Run!
+```{r}
+# Initialize GENESPACE run
+gpar <- init_genespace(wd = workdir, path2mcscanx = path2mcscanx, dotplots = "never", overwrite = FALSE)
+
+# Run GENESPACE!
+out <- run_genespace(gpar)
+```
+

@@ -1,0 +1,48 @@
+#!/bin/bash --login
+
+#SBATCH --job-name=IPRScan_Janv1.1_merge
+#SBATCH --partition=batch
+#SBATCH --time=02:00:00
+#SBATCH --nodes=1
+#SBATCH --ntasks-per-node=1
+#SBATCH --cpus-per-task=1
+#SBATCH --mem=4G
+#SBATCH --mail-user=stric132@msu.edu
+#SBATCH --mail-type=ALL
+#SBATCH --output=/mnt/home/stric132/JiangLab/StRAP3/scripts/bash/SLURMs/%x-%j.SLURMout
+
+# Merges the per-chunk InterProScan outputs. Submit with --dependency=afterok:<array jobid>
+# so it only runs if every chunk succeeded.
+
+set -euo pipefail
+
+ANNOT_DIR=/mnt/gs21/scratch/stric132/genomes/potato/Janv1.1/annotation/hc_repr_models
+WORK_DIR=$ANNOT_DIR/IPRScan_array_12.01.2026
+PREFIX=IPRScan_Janv1.1_HCReprProts_12.01.2026
+
+cd "$WORK_DIR"
+
+# TSV has no header, so a plain concatenation is fine
+cat out/chunk_*.tsv > "$PREFIX".tsv
+
+# GFF3: one version header, all feature sections, then all ##FASTA sections
+{
+    echo "##gff-version 3"
+    for f in out/chunk_*.gff3; do
+        awk '/^##FASTA/ { exit } !/^##gff-version/' "$f"
+    done
+    echo "##FASTA"
+    for f in out/chunk_*.gff3; do
+        awk 'infasta; /^##FASTA/ { infasta = 1 }' "$f"
+    done
+} > "$PREFIX".gff3
+
+# XML is left per chunk in out/ (merging InterProScan XML is rarely needed)
+
+# Sanity checks
+n_in=$(cat chunks/chunk_*.fa | grep -c '^>')
+n_hit=$(cut -f1 "$PREFIX".tsv | sort -u | wc -l)
+echo "Proteins submitted:            $n_in"
+echo "Proteins with >=1 IPR hit:     $n_hit"
+echo "Chunk TSVs merged:             $(ls out/chunk_*.tsv | wc -l) (expect 10)"
+echo "Merged outputs in: $WORK_DIR"

@@ -1,0 +1,80 @@
+---
+title: "InvestigateSTREME_12.17.2026.Rmd"
+author: "Luke W. Strickland"
+date: "2026-12-17"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+Investigate STREME output from motif enrichment of promoter regions of *rap3* upregulated genes.
+
+# Packages
+```{r}
+library(tidyverse)
+```
+
+# Files
+```{r}
+# Genes of interest
+GOIs <- read_tsv("/mnt/home/stric132/JiangLab/StRAP3/Experiments/RNA-seq_DEG_Analysis/PotatoGOIs/rap3_TuberDEGs_potatoGOIs_12.10.2026.tsv") |>
+  filter(!is.na(Jan_ID)) |> # the DEG analysis uses Jan IDs, so genes without one can't be labeled
+  distinct(Jan_ID, gene) # one row per Jan gene
+
+# STREME results
+streme <- read_tsv("/mnt/research/jjiang_plb/stric132/StRAP3/RNA-seq/DEGs_MotifEnrichment/12.08.2026/STREME/MotifWidth7-9bp/Tuber_rap3/sequences.tsv")
+
+# Janv1.1 functional annotation
+jan_funcanno <- read_tsv(file = "/mnt/gs21/scratch/stric132/genomes/potato/Janv1.1/annotation/jan_v1.1.functional_annotation.txt", col_names = c("gene_ID", "description")) |>
+  mutate(gene_ID = str_remove(gene_ID, "\\.\\d+$"))
+```
+
+# Filter STREME results for WRKY W-box containing motif (STREME-2; 2-AAAGTCAAC)
+```{r}
+wrky_motifs <- streme |>
+  filter(motif_ALT_ID == "STREME-2" & seq_Class == "tp") |> # select STREME-2 motif IDs in promoters of rap3 upregulated genes
+  mutate(seq_ID = str_remove(seq_ID, "\\.\\d+::.*")) # strip promoter region coordinates + isoform identifiers off gene IDs
+
+# Assessment:
+message("Number of WRKY motifs identified: ", nrow(wrky_motifs))
+message("Number of gene promoters in which WRKY motifs are identified: ", nrow(wrky_motifs |> distinct(seq_ID)))
+```
+So, this WRKY motif is identified precisely once in the promoters of 533 genes upregulated in *rap3* tubers.
+
+# Overlap list of genes whose promoters contain WRKY motif with genes of interest
+```{r}
+overlap_GOIsxWRKYs <- GOIs |>
+  filter(Jan_ID %in% wrky_motifs$seq_ID)
+overlap_GOIsxWRKYs
+```
+3 genes of interest contain this motif in their promoter regions:
+1) StSWEET10b: Soltu.Jan_v1.1.03G021660
+2) StPGSIPf: Soltu.Jan_v1.1.04G032580
+3) StTPP8: Soltu.Jan_v1.1.06G019270
+
+# What are the genes for which I could identify WRKY promoters in their promoters?
+```{r}
+wrky_motif_genes <- wrky_motifs |>
+  left_join(jan_funcanno, join_by("seq_ID" == "gene_ID")) |>
+  distinct(seq_ID, .keep_all = TRUE) |>
+  select(seq_ID, description) |>
+  rename("gene_ID" = "seq_ID")
+wrky_motif_genes
+```
+
+# Save file(s)
+## List of genes w/ WRKY motif in promoter
+```{r}
+out_dir <- "/mnt/research/jjiang_plb/stric132/StRAP3/RNA-seq/DEGs_MotifEnrichment/12.08.2026/STREME/MotifWidth7-9bp/Tuber_rap3/InvestigateSTREME/12.17.2026/"
+dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
+
+write_tsv(wrky_motif_genes,
+          file.path(out_dir, "WRKY_MotifContaining_Up-DEGs.tsv"),
+          col_names = TRUE)
+```
+
+
+
+

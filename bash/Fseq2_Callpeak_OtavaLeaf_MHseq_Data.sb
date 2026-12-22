@@ -1,0 +1,26 @@
+#!/bin/bash --login
+
+#SBATCH --partition=batch
+#SBATCH --time=12:00:00
+#SBATCH --nodes=1
+#SBATCH --ntasks-per-node=1
+#SBATCH --cpus-per-task=20
+#SBATCH --mem=200G
+#SBATCH --mail-user=stric132@msu.edu
+#SBATCH --mail-type=ALL
+#SBATCH --output=/mnt/home/stric132/JiangLab/StRAP3/scripts/bash/SLURMs/%x-%j.SLURMout
+
+module purge
+source /mnt/home/stric132/miniconda3/etc/profile.d/conda.sh
+conda activate fseq2
+cd /mnt/gs21/scratch/stric132/Otava_ASE/ASCA/DiffBind_08.07.2025/leaf/seq_data_process/seq_data_process_01.26.2026/
+
+# Call peaks in Otava genome (just 48 chromosomes) using leaf MH-seq data
+fseq2 callpeak OYL_1+2.aln.sorted.mapped.uniq.chrs.bed \
+-control_file /mnt/gs21/scratch/stric132/Otava_ASE/ASCA/DiffBind_08.07.2025/control_data_process_for_Fseq2/control_data_process_for_leaf_01.26.2026/Otava_ctrl.aln.sorted.mapped.uniq.chrs.bed \
+-v -f 0 -fc 0 -l 200 -q_thr 0.01 -o fseq2_callpeak_01.26.2026/ -name OYL1+2 -cpus 20
+
+# Process .narrowPeak to BED file + filter for peaks with a minimum length of 100 bp
+cd fseq2_callpeak_01.26.2026/
+awk '{print $1 "\t" $2 "\t" $3 "\t" $4 "\t" $6}' OYL1+2_peaks.narrowPeak > OYL1+2_peaks.bed
+awk '($3 - $2) >= 100' OYL1+2_peaks.bed > OYL1+2_peaks_minlen100.bed

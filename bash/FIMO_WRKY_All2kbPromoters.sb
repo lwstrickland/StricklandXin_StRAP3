@@ -1,0 +1,37 @@
+#!/bin/bash --login
+
+#SBATCH --partition=batch
+#SBATCH --time=2:00:00
+#SBATCH --nodes=1
+#SBATCH --ntasks-per-node=1
+#SBATCH --cpus-per-task=1
+#SBATCH --mem=10G
+#SBATCH --mail-user=stric132@msu.edu
+#SBATCH --mail-type=ALL
+#SBATCH --output=/mnt/home/stric132/JiangLab/StRAP3/scripts/bash/SLURMs/%x-%j.SLURMout
+
+# Scan the 2kb promoters of all Janv1.1 genes for a single JASPAR WRKY motif w/ FIMO.
+# Output (fimo.tsv) is used downstream in WRKYMotifEnrichment_rap3Tuber_12.18.2026.Rmd
+
+module purge
+module load MEME/5.5.4-gompi-2022b # v5.5.4
+cd /mnt/research/jjiang_plb/stric132/StRAP3/RNA-seq/DEGs_MotifEnrichment/12.08.2026/
+mkdir -p FIMO/12.18.2026/
+
+# Files
+MOTIF=FIMO/MA1303.2.meme
+PROMOTERS=Promoters_2kb/All_2kbPromoters_12.17.2026.fa # 35,980 promoters
+BACKGROUND=FIMO/12.18.2026/All_2kbPromoters_background.txt
+
+# Get A/C/G/T frequencies across all promoters, so FIMO knows what to expect by chance (promoters are AT-rich)
+fasta-get-markov "$PROMOTERS" "$BACKGROUND"
+
+# Scan all promoters (both strands) for the WRKY motif
+# --thresh: keep motif hits w/ p-value < 1e-4 (FIMO default)
+# --max-stored-scores: raised from 100,000, as FIMO throws out its weakest hits if it goes over this limit
+fimo --oc FIMO/12.18.2026/WRKY_All2kbPromoters/ \
+--bgfile "$BACKGROUND" \
+--thresh 1e-4 \
+--no-pgc \
+--max-stored-scores 1000000 \
+"$MOTIF" "$PROMOTERS"

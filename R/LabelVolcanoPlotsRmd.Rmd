@@ -1,0 +1,261 @@
+---
+title: "Label genes of interest on DEG volcano plots"
+author: "Luke W. Strickland"
+date: "2026-12-15"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+Remake the volcano plots from `DEG_Analysis_11.30.2026.Rmd`, this time with arrows + gene names pointing to specific genes of interest (GOIs). DESeq2 does not need to be re-run here; results are just loaded in from files.
+
+# Packages
+`ggrepel` adds labels to ggplots & automatically nudges them apart so that they don't overlap. It is on CRAN, so if needed: `install.packages("ggrepel")`.
+```{r}
+library(tidyverse)
+library(ggrepel)
+
+# Plot settings
+# NOTE: do not load `showtext` in this script (or in the same R session). It draws all text as shapes, which makes the text in saved plots uneditable in Adobe Illustrator.
+theme_set(theme_minimal(base_family = "Helvetica",
+                        base_size = 15))
+```
+
+# Directories
+```{r}
+# DESeq2 results
+deg_dir <- "/mnt/research/jjiang_plb/stric132/StRAP3/RNA-seq/DEGs/12.03.2026"
+
+# Labeled volcano plots will be saved here
+out_dir <- "/mnt/research/jjiang_plb/stric132/StRAP3/RNA-seq/LabelVolcanoPlots/12.15.2026"
+dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
+```
+
+# Files
+## DESeq2 results (all tested genes)
+Made in `DEG_Analysis_11.30.2026.Rmd`. Includes non-significant genes, which are the grey dots.
+```{r}
+RAP3_ko_tuber <- read_tsv(file.path(deg_dir, "RAP3_ko_tuber_all_genes.tsv"))
+```
+
+## Potato GOIs
+Compiled in `CompilePotatoGOIs_12.10.2026.Rmd`. This is where the gene names come from.
+```{r}
+# Read in GOIs upregulated in rap3 tubers
+GOIs <- read_tsv("/mnt/home/stric132/JiangLab/StRAP3/Experiments/RNA-seq_DEG_Analysis/PotatoGOIs/rap3_TuberDEGs_potatoGOIs_12.10.2026.tsv") |>
+  filter(!is.na(Jan_ID)) |> # the DEG analysis uses Jan IDs, so genes without one can't be labeled
+  distinct(Jan_ID, gene) # one row per Jan gene
+
+# Manually rename some genes
+rename_GOIs <- GOIs |>
+  mutate(gene = str_replace(gene, "GSIPh", "StPGSIPh"),
+         gene = str_replace(gene, "GSIPf", "StPGSIPf"),
+         gene = str_replace(gene, "cwINVg", "StcwINV"),
+         gene = str_replace(gene, "TPT-like1", "StTPT-like1"),
+         gene = str_replace(gene, "SWEET1e; SWEET1g", "StSWEET1g"),
+         gene = str_replace(gene, "SWEET2b", "StSWEET2b"),
+         gene = str_replace(gene, "SWEET11b", "StSWEET11b"),
+         gene = str_replace(gene, "SWEET11c", "StSWEET11c"),
+         gene = str_replace(gene, "SWEET10d", "StSWEET10d"),
+         gene = str_replace(gene, "SWEET10b", "StSWEET10b"),
+         gene = str_replace(gene, "TPP8", "StTPP8"),
+         gene = str_replace(gene, "TPP9", "StTPP9"),
+         gene = str_replace(gene, "TPS5", "StTPS5"),
+         gene = str_replace(gene, "Inv-Inhibitor1", "StInvInh1"),
+         gene = str_replace(gene, "Inv-Inhibitor2", "StInvInh2")
+         )
+
+# Reduce actual GOI list to be plotted
+actual_GOIs <- c("StPGSIPh", "StPGSIPf", "StcwINV", "StBEL11", "StGA2ox1", "StTPT-like1", "StSWEET1g", "StSWEET2b", "StSWEET11b", "StSWEET11c", "StSWEET10b", "StSWEET10d", "StTPP8", "StTPP9", "StTPS5", "StInvInh1", "StInvInh2")
+redGOIs <- rename_GOIs |>
+  filter(gene %in% actual_GOIs)
+```
+
+# Functions
+## Axis breaks
+Squeezes one or more parts of an axis into narrow gaps. Everything outside of the gaps keeps its normal spacing.
+```{r}
+# - brk: where each break starts & ends, in order, e.g., c(40, 60) for one break or c(40, 60, 62, 84) for two
+# - gap: width of the gap that is left over at each break, in axis units
+squeeze_axis <- function(brk, gap) {
+  start <- brk[c(TRUE, FALSE)] # 1st, 3rd, 5th... values
+  end <- brk[c(FALSE, TRUE)] # 2nd, 4th, 6th... values
+  removed <- (end - start) - gap # how much of the axis gets cut out at each break
+
+  # Real value --> position on the plot
+  # At each break: values before it don't move, values after it shift back by `removed`, & values inside it are squeezed
+  squeeze <- function(x) {
+    new_x <- x
+    for (i in seq_along(start)) {
+      frac <- (x - start[i]) / (end[i] - start[i]) # how far through the break is each value?
+      frac <- pmin(pmax(frac, 0), 1) # before the break = 0, after the break = 1
+      new_x <- new_x - removed[i] * frac
+    }
+    new_x
+  }
+
+  # Position on the plot --> real value (the exact reverse)
+  new_start <- squeeze(start) # where each gap starts on the plot
+  unsqueeze <- function(x) {
+    old_x <- x
+    for (i in seq_along(start)) {
+      frac <- pmin(pmax((x - new_start[i]) / gap, 0), 1)
+      old_x <- old_x + removed[i] * frac
+    }
+    old_x
+  }
+
+  # Axis numbers: the usual ones, minus any inside a break, plus the edges of each break
+  axis_numbers <- function(lims) {
+    ticks <- scales::extended_breaks(n = 8)(lims)
+    in_break <- map_lgl(ticks, \(t) any(t > start & t < end))
+    sort(unique(c(ticks[!in_break], brk)))
+  }
+
+  scales::trans_new(name = "squeeze_axis", transform = squeeze, inverse = unsqueeze, breaks = axis_numbers)
+}
+
+# Make everything needed to break one axis: the squeezed scale, white strips to interrupt the gridlines, & "//" marks
+# - axis: "x" or "y"
+# - values: the data plotted on that axis
+break_axis <- function(axis, brk, values, gap_size) {
+  if (is.null(brk)) return(NULL) # no break
+
+  start <- brk[c(TRUE, FALSE)]
+  end <- brk[c(FALSE, TRUE)]
+
+  # Gap width = a fraction of the axis that is left after cutting out the breaks
+  gap <- gap_size * (diff(range(values)) - sum(end - start))
+
+  if (axis == "x") {
+    list(
+      scale_x_continuous(transform = squeeze_axis(brk, gap)),
+      annotate("rect", xmin = start, xmax = end, ymin = -Inf, ymax = Inf, fill = "white"),
+      annotate("text", x = (start + end) / 2, y = -Inf, label = "//", size = 5)
+    )
+  } else {
+    list(
+      scale_y_continuous(transform = squeeze_axis(brk, gap)),
+      annotate("rect", xmin = -Inf, xmax = Inf, ymin = start, ymax = end, fill = "white"),
+      annotate("text", x = -Inf, y = (start + end) / 2, label = "//", size = 5, angle = 90)
+    )
+  }
+}
+```
+
+## Volcano plot
+```{r}
+# Make a volcano plot with labeled GOIs
+# - df: DESeq2 results
+# - genes: names of the genes to label, spelled as in the redGOIs table.
+#          By default, label every GOI that is a DEG.
+# - x_break, y_break: where each break starts & ends. NULL = no break.
+#          One break: c(40, 60). Two breaks: c(40, 60, 62, 84). And so on.
+# - gap_size: size of the gap drawn at each break, as a fraction of the axis that is left
+plot_labeled_volcano <- function(df, genes = NULL, x_break = NULL, y_break = NULL, gap_size = 0.05) {
+  # Prep
+  df <- df |>
+    mutate(status = case_when( # categorize genes as upregulated, downregulated, or not significant (NS) relative to WT
+      padj < 0.05 & log2FoldChange >= 1 ~ "Up",
+      padj < 0.05 & log2FoldChange <= -1 ~ "Down",
+      T ~ "NS"
+    ),
+    status = factor(status, levels = c("Up", "Down", "NS"))) |> # order
+    mutate(neglog10padj = -log10(padj)) |> # make -log10(padj) column
+    mutate(Jan_ID = str_remove(gene_ID, "\\.[^.]*$")) |> # strip isoform number to match the GOIs table
+    left_join(redGOIs, by = "Jan_ID") # add (renamed) gene names (NA if not a GOI)
+
+  # Pull out the genes to label
+  if (is.null(genes)) {
+    to_label <- df |> filter(!is.na(gene), status != "NS")
+  } else {
+    to_label <- df |> filter(gene %in% genes)
+  }
+
+  # Plot
+  ggplot(df, aes(x = log2FoldChange, y = neglog10padj, color = status)) +
+    # Added first, so that the white strips sit behind the dots & never hide any
+    break_axis("x", x_break, df$log2FoldChange, gap_size) +
+    break_axis("y", y_break, df$neglog10padj, gap_size) +
+    coord_cartesian(clip = "off") + # lets the "//" marks sit right on the edge of the plot
+    geom_point(alpha = 0.7, size = 1.5) +
+    scale_color_manual(
+      values = c("Up" = "#E34234", "Down" = "#0072B2", "NS" = "lightgrey")
+    ) +
+    geom_vline(xintercept = c(-1, 1), linetype = "dashed") +
+    geom_hline(yintercept = -log10(0.05), linetype = "dashed") +
+    # Circle the labeled genes in black so that they stand out
+    geom_point(data = to_label, shape = 21, color = "black", size = 2) +
+    # Gene names + arrows
+    geom_label_repel(
+      data = to_label,
+      aes(label = gene),
+      color = "black",
+      fill = alpha("white", 0.85), # white box behind each name, so it's readable on top of dots
+      label.padding = 0.15,
+      family = "Helvetica", # labels do not use the theme's font, so it is set here too
+      fontface = "italic",
+      size = 3.5,
+      # Start labels up & away from the crowded center (right for upregulated, left for downregulated)
+      nudge_x = if_else(to_label$log2FoldChange > 0, 4, -4),
+      nudge_y = 0.15 * max(df$neglog10padj),
+      arrow = arrow(length = unit(0.008, "npc"), type = "closed"), # arrow pointing to the dot
+      segment.size = 0.3, # arrow line thickness
+      min.segment.length = 0, # always draw the arrow, even if the label is close to its dot
+      point.padding = 0.2, # small gap between arrow tip & dot
+      box.padding = 0.4, # space between labels (increase to spread them out more)
+      force = 5, # how strongly labels push each other apart
+      max.overlaps = Inf, # never drop a label
+      max.time = 5, max.iter = 100000, # give it enough time to find a clean layout
+      seed = 1 # same label positions every time
+    ) +
+    labs(x = "log2FC Expression",
+         y = "-log10(padj)")
+}
+```
+
+# Labeled volcano plot
+By default, all GOIs that are DEGs are labeled. To only label certain genes, list their names, e.g.:
+`plot_labeled_volcano(RAP3_ko_tuber, genes = c("StSWEET11b", "StSWEET11c", "StBEL11"))`
+(genes listed by name are labeled even if they are not significant).
+
+Use `x_break` and `y_break` to change where the axes are broken (as many start/end pairs as needed), or leave them out for normal axes. The breaks below only cut out empty space; no genes fall inside of them.
+
+## RAP3-KO Tuber
+```{r, fig.width = 9, fig.height = 7}
+RAP3_ko_tuber_volcano_labeled <- plot_labeled_volcano(RAP3_ko_tuber,
+                                                      x_break = c(12, 20),
+                                                      y_break = c(40, 60, 62, 84))
+RAP3_ko_tuber_volcano_labeled
+```
+
+# Save plots
+## RAP3-KO Tuber
+```{r}
+ggsave(plot = RAP3_ko_tuber_volcano_labeled,
+       filename = file.path(out_dir, "RAP3_ko_tuber_volcano_labeled.svg"),
+       device = "svg", width = 9, height = 7)
+ggsave(plot = RAP3_ko_tuber_volcano_labeled,
+       filename = file.path(out_dir, "RAP3_ko_tuber_volcano_labeled.png"),
+       device = "png", width = 9, height = 7, bg = "white")
+```
+
+DATE: 12.16.2026
+Implement axis breaks to maximize the figure's real estate.
+## RAP3-KO Tuber
+```{r}
+out_dir2 <- "/mnt/research/jjiang_plb/stric132/StRAP3/RNA-seq/LabelVolcanoPlots/12.16.2026/"
+dir.create(out_dir2, showWarnings = FALSE)
+
+ggsave(plot = RAP3_ko_tuber_volcano_labeled,
+       filename = file.path(out_dir2, "RAP3_ko_tuber_volcano_labeled.svg"),
+       device = "svg", width = 9, height = 7)
+ggsave(plot = RAP3_ko_tuber_volcano_labeled,
+       filename = file.path(out_dir2, "RAP3_ko_tuber_volcano_labeled.png"),
+       device = "png", width = 9, height = 7, bg = "white")
+ggsave(plot = RAP3_ko_tuber_volcano_labeled,
+       filename = file.path(out_dir2, "RAP3_ko_tuber_volcano_labeled.pdf"),
+       device = "pdf", width = 9, height = 7, bg = "white")
+```

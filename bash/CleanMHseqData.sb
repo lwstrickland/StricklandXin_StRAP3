@@ -1,0 +1,27 @@
+#!/bin/bash --login
+
+#SBATCH --partition=batch
+#SBATCH --time=12:00:00
+#SBATCH --nodes=1
+#SBATCH --ntasks-per-node=1
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=100G
+#SBATCH --mail-user=stric132@msu.edu
+#SBATCH --mail-type=ALL
+#SBATCH --output=/mnt/home/stric132/JiangLab/StRAP3/scripts/bash/SLURMs/%x-%j.SLURMout
+
+source /mnt/home/stric132/miniconda3/etc/profile.d/conda.sh
+conda activate mhseq
+
+# Run Trimmomatic (v0.39) on MH-seq data + fastqc (v0.12.1) to assess data quality post-cleaning
+trimmomatic SE -threads 8 -phred33 /mnt/gs21/scratch/stric132/Otava_MH-seq/Otava_MH-seq_2024_0516_DNASeq_SE100/20240516_DNASeq_SE100/combined_reads/OYL_1-A4_S1_L001_L002_R1_001.fastq.gz /mnt/gs21/scratch/stric132/Otava_MH-seq/Otava_MH-seq_2024_0516_DNASeq_SE100/20240516_DNASeq_SE100/trimmed_reads/OYL_1-A4_S1_L001_L002_R1_001_TRIMMED.fastq.gz ILLUMINACLIP:/mnt/gs21/scratch/stric132/Otava_MH-seq/custom_adapter_sets/for_OYL_1_adapts.fa:2:30:10 LEADING:3 TRAILING:3 SLIDINGWINDOW:4:15 MINLEN:50 # Trim OYL_1 reads
+fastqc -o /mnt/gs21/scratch/stric132/Otava_MH-seq/Otava_MH-seq_2024_0516_DNASeq_SE100/20240516_DNASeq_SE100/trimmed_reads/trimmed_FastQC/OYL_1/ -t 6 /mnt/gs21/scratch/stric132/Otava_MH-seq/Otava_MH-seq_2024_0516_DNASeq_SE100/20240516_DNASeq_SE100/trimmed_reads/OYL_1-A4_S1_L001_L002_R1_001_TRIMMED.fastq.gz
+
+trimmomatic SE -threads 8 -phred33 /mnt/gs21/scratch/stric132/Otava_MH-seq/Otava_MH-seq_2024_0516_DNASeq_SE100/20240516_DNASeq_SE100/combined_reads/OYL_2-A5_S2_L001_L002_R1_001.fastq.gz /mnt/gs21/scratch/stric132/Otava_MH-seq/Otava_MH-seq_2024_0516_DNASeq_SE100/20240516_DNASeq_SE100/trimmed_reads/OYL_2-A5_S2_L001_L002_R1_001_TRIMMED.fastq.gz ILLUMINACLIP:/mnt/gs21/scratch/stric132/Otava_MH-seq/custom_adapter_sets/for_other_samples_adapts.fa:2:30:10 LEADING:3 TRAILING:3 SLIDINGWINDOW:4:15 MINLEN:50 # Trim OYL_2 reads
+fastqc -o /mnt/gs21/scratch/stric132/Otava_MH-seq/Otava_MH-seq_2024_0516_DNASeq_SE100/20240516_DNASeq_SE100/trimmed_reads/trimmed_FastQC/OYL_2/ -t 6 /mnt/gs21/scratch/stric132/Otava_MH-seq/Otava_MH-seq_2024_0516_DNASeq_SE100/20240516_DNASeq_SE100/trimmed_reads/OYL_2-A5_S2_L001_L002_R1_001_TRIMMED.fastq.gz
+
+trimmomatic SE -threads 8 -phred33 /mnt/gs21/scratch/stric132/Otava_MH-seq/Otava_MH-seq_2024_0516_DNASeq_SE100/20240516_DNASeq_SE100/combined_reads/OT_1-A9_S5_L001_L002_R1_001.fastq.gz /mnt/gs21/scratch/stric132/Otava_MH-seq/Otava_MH-seq_2024_0516_DNASeq_SE100/20240516_DNASeq_SE100/trimmed_reads/OT_1-A9_S5_L001_L002_R1_001_TRIMMED.fastq.gz ILLUMINACLIP:/mnt/gs21/scratch/stric132/Otava_MH-seq/custom_adapter_sets/for_other_samples_adapts.fa:2:30:10 LEADING:3 TRAILING:3 SLIDINGWINDOW:4:15 MINLEN:50 # Trim OT_1 reads
+fastqc -o /mnt/gs21/scratch/stric132/Otava_MH-seq/Otava_MH-seq_2024_0516_DNASeq_SE100/20240516_DNASeq_SE100/trimmed_reads/trimmed_FastQC/OT_1/ -t 6 /mnt/gs21/scratch/stric132/Otava_MH-seq/Otava_MH-seq_2024_0516_DNASeq_SE100/20240516_DNASeq_SE100/trimmed_reads/OT_1-A9_S5_L001_L002_R1_001_TRIMMED.fastq.gz
+
+trimmomatic SE -threads 8 -phred33 /mnt/gs21/scratch/stric132/Otava_MH-seq/Otava_MH-seq_2024_0516_DNASeq_SE100/20240516_DNASeq_SE100/combined_reads/OT_2-A10_S3_L001_L002_R1_001.fastq.gz /mnt/gs21/scratch/stric132/Otava_MH-seq/Otava_MH-seq_2024_0516_DNASeq_SE100/20240516_DNASeq_SE100/trimmed_reads/OT_2-A10_S3_L001_L002_R1_001_TRIMMED.fastq.gz ILLUMINACLIP:/mnt/gs21/scratch/stric132/Otava_MH-seq/custom_adapter_sets/for_other_samples_adapts.fa:2:30:10 LEADING:3 TRAILING:3 SLIDINGWINDOW:4:15 MINLEN:50 # Trim OT_2 reads
+fastqc -o /mnt/gs21/scratch/stric132/Otava_MH-seq/Otava_MH-seq_2024_0516_DNASeq_SE100/20240516_DNASeq_SE100/trimmed_reads/trimmed_FastQC/OT_2/ -t 6 /mnt/gs21/scratch/stric132/Otava_MH-seq/Otava_MH-seq_2024_0516_DNASeq_SE100/20240516_DNASeq_SE100/trimmed_reads/OT_2-A10_S3_L001_L002_R1_001_TRIMMED.fastq.gz

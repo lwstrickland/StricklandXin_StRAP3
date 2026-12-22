@@ -1,0 +1,49 @@
+#!/bin/bash --login
+
+#SBATCH --partition=batch
+#SBATCH --time=6:00:00
+#SBATCH --nodes=1
+#SBATCH --ntasks-per-node=1
+#SBATCH --cpus-per-task=20
+#SBATCH --mem=200G
+#SBATCH --mail-user=stric132@msu.edu
+#SBATCH --mail-type=ALL
+#SBATCH --output=/mnt/home/stric132/JiangLab/StRAP3/scripts/bash/SLURMs/%x-%j.SLURMout
+
+source /mnt/home/stric132/miniconda3/etc/profile.d/conda.sh
+conda activate mhseq
+
+cd /mnt/gs21/scratch/stric132/Otava_MH-seq/06.05.2025_Otava_MH-seq/reprocess_data_06.11.2025/
+
+# Build bowtie2 aln index for Desiree organellar genomes
+mkdir /mnt/gs21/scratch/stric132/Otava_MH-seq/06.05.2025_Otava_MH-seq/reprocess_data_06.11.2025/aln_indices/ # directory for alignment indices
+bowtie2-build --threads 20 /mnt/gs21/scratch/stric132/Otava_MH-seq/chloroplast_mitochondrion_genomes_Stuberosum_Desiree.fa aln_indices/chloroplast_mitochondrion_genomes_Stuberosum_Desiree.fa
+
+mkdir /mnt/gs21/scratch/stric132/Otava_MH-seq/06.05.2025_Otava_MH-seq/reprocess_data_06.11.2025/del_mito_chl_reads/ # directory for alns and filtered reads
+# OYL_1 (Otava young leaf, replicate 1)
+bowtie2 --threads 20 -x aln_indices/chloroplast_mitochondrion_genomes_Stuberosum_Desiree.fa -U /mnt/gs21/scratch/stric132/Otava_MH-seq/Otava_MH-seq_2024_0516_DNASeq_SE100/20240516_DNASeq_SE100/trimmed_reads/OYL_1-A4_S1_L001_L002_R1_001_TRIMMED.fastq.gz -S del_mito_chl_reads/OYL_1.aln.chl.mito.sam
+# Remove mapping reads (contamination from Desiree plastid and mitochondrial genomes)
+awk 'index($3, "NC") == 0 && index($3, "MN") == 0' del_mito_chl_reads/OYL_1.aln.chl.mito.sam > del_mito_chl_reads/OYL_1.del.chl.mito.sam
+# Convert SAM to FASTQ
+picard SamToFastq -I del_mito_chl_reads/OYL_1.del.chl.mito.sam -F del_mito_chl_reads/OYL_1.del.chl.mito.fastq
+
+# OYL_2 (Otava young leaf, replicate 2)
+bowtie2 --threads 20 -x aln_indices/chloroplast_mitochondrion_genomes_Stuberosum_Desiree.fa -U /mnt/gs21/scratch/stric132/Otava_MH-seq/Otava_MH-seq_2024_0516_DNASeq_SE100/20240516_DNASeq_SE100/trimmed_reads/OYL_2-A5_S2_L001_L002_R1_001_TRIMMED.fastq.gz -S del_mito_chl_reads/OYL_2.aln.chl.mito.sam
+# Remove mapping reads (contamination from Desiree plastid and mitochondrial genomes)
+awk 'index($3, "NC") == 0 && index($3, "MN") == 0' del_mito_chl_reads/OYL_2.aln.chl.mito.sam > del_mito_chl_reads/OYL_2.del.chl.mito.sam
+# Convert SAM to FASTQ
+picard SamToFastq -I del_mito_chl_reads/OYL_2.del.chl.mito.sam -F del_mito_chl_reads/OYL_2.del.chl.mito.fastq
+
+# OT_1 (Otava tuber, replicate 1)
+bowtie2 --threads 20 -x aln_indices/chloroplast_mitochondrion_genomes_Stuberosum_Desiree.fa -U /mnt/gs21/scratch/stric132/Otava_MH-seq/Otava_MH-seq_2024_0516_DNASeq_SE100/20240516_DNASeq_SE100/trimmed_reads/OT_1-A9_S5_L001_L002_R1_001_TRIMMED.fastq.gz -S del_mito_chl_reads/OT_1.aln.chl.mito.sam
+# Remove mapping reads (contamination from Desiree plastid and mitochondrial genomes)
+awk 'index($3, "NC") == 0 && index($3, "MN") == 0' del_mito_chl_reads/OT_1.aln.chl.mito.sam > del_mito_chl_reads/OT_1.del.chl.mito.sam
+# Convert SAM to FASTQ
+picard SamToFastq -I del_mito_chl_reads/OT_1.del.chl.mito.sam -F del_mito_chl_reads/OT_1.del.chl.mito.fastq
+
+# OT_2 (Otava tuber, replicate 2)
+bowtie2 --threads 20 -x aln_indices/chloroplast_mitochondrion_genomes_Stuberosum_Desiree.fa -U /mnt/gs21/scratch/stric132/Otava_MH-seq/Otava_MH-seq_2024_0516_DNASeq_SE100/20240516_DNASeq_SE100/trimmed_reads/OT_2-A10_S3_L001_L002_R1_001_TRIMMED.fastq.gz -S del_mito_chl_reads/OT_2.aln.chl.mito.sam
+# Remove mapping reads (contamination from Desiree plastid and mitochondrial genomes)
+awk 'index($3, "NC") == 0 && index($3, "MN") == 0' del_mito_chl_reads/OT_2.aln.chl.mito.sam > del_mito_chl_reads/OT_2.del.chl.mito.sam
+# Convert SAM to FASTQ
+picard SamToFastq -I del_mito_chl_reads/OT_2.del.chl.mito.sam -F del_mito_chl_reads/OT_2.del.chl.mito.fastq

@@ -1,0 +1,713 @@
+---
+title: "GO term enrichment (clusterProfiler) of StRAP1-KO (leaf) + StRAP3-KO (stolon + tuber) DEGs using InterProScan annotations of Jan_v1.1"
+author: "Luke W. Strickland"
+date: "2026-12-03"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+This Rmd is for two tasks:
+1. Simply overlap list of DEGs w/ list of known/proposed tuberization genes. Are any important genes differentially expressed, and in what direction?
+2. Perform GO term enrichment on DEGs in StRAP1- & StRAP3-KOs in Jan using GO terms assigned by InterProScan (v5.72-103.0, run with `--goterms`).
+
+Overview of the clusterProfiler GO term enrichment workflow:
+
+1. **Parse** the InterProScan TSV → one row per gene–GO pair ("direct" annotations).
+2. **Clean** the GO IDs against `GO.db` (fix secondary/alternate IDs, drop obsolete ones) and assign each term to its ontology (BP / MF / CC).
+3. **Propagate** annotations up the GO graph (a gene annotated to a child term is also annotated to all of that term's ancestors). This is the "true path rule" and is what `enrichGO()` does internally for model organisms; `enricher()` with a custom `TERM2GENE` does **not** do this for you.
+4. **Build the universe** (background) per DEG analysis and ontology: genes tested in that DEG analysis that have ≥1 GO annotation in that ontology.
+5. **Build gene sets** (all / up / down DEGs per DEG analysis) and run `enricher()` (single gene set) and `compareCluster()` (up vs. down side by side), each against its own comparison's universe.
+6. **Save** tables and plots.
+
+# Packages
+```{r}
+library(clusterProfiler) # v4.10.0
+library(enrichplot) # v1.22.0
+library(GO.db) # v3.19.0           # GO graph (ancestors), term names, ontology of each term
+library(AnnotationDbi) # v1.64.1
+library(tidyverse) # v2.0.0
+library(readxl) # v1.5.0
+
+# Plot settings
+library(showtext)
+font_add_google("Fira sans", family = "Fira sans")
+showtext_auto()
+theme_set(theme_minimal(base_family = "Fira sans",
+                        base_size = 15))
+
+# Record the GO.db release used. NOTE: the GO release bundled with InterProScan 5.72 and the one in GO.db may differ slightly; the cleaning step below handles IDs that GO.db does not recognize.
+GO_dbInfo()
+```
+
+# Files
+```{r}
+# Directory to which result tables & plots will be written
+out_dir <- "/mnt/research/jjiang_plb/stric132/StRAP3/RNA-seq/FuncAnalysisDEGs/12.03.2026"
+
+# List of known/proposed potato tuberization genes (Excel) . . . read in directly here
+tuberization_genes <- read_xlsx(file.path(out_dir, "potato_tuberization_genes_DMv6.1.xlsx"),
+                                col_names = TRUE)
+
+# Janv1.1 functional annotation
+jan_funcanno <- read_tsv(file = "/mnt/gs21/scratch/stric132/genomes/potato/Janv1.1/annotation/jan_v1.1.functional_annotation.txt",
+                         col_names = c("geneID", "description"))
+
+# InterProScan (v5.72-103.0) TSV
+ipr_file <- "/mnt/gs21/scratch/stric132/genomes/potato/Janv1.1/annotation/hc_repr_models/IPRScan_array_12.01.2026/IPRScan_Janv1.1_HCReprProts_12.01.2026.tsv"
+
+# Outputs of DEG analysis, one entry per comparison (mutant vs. wild-type x 3 tissues).
+# Names (RAP1_leaf, ...) are used everywhere below, so these are kept identical in both vectors.
+# DEG results (filtered DEGs)
+deg_files <- c(
+  RAP1_leaf   = "/mnt/research/jjiang_plb/stric132/StRAP3/RNA-seq/DEGs/12.03.2026/RAP1_ko_leaf_results.tsv",
+  RAP3_stolon = "/mnt/research/jjiang_plb/stric132/StRAP3/RNA-seq/DEGs/12.03.2026/RAP3_ko_stolon_results.tsv",
+  RAP3_tuber  = "/mnt/research/jjiang_plb/stric132/StRAP3/RNA-seq/DEGs/12.03.2026/RAP3_ko_tuber_results.tsv"
+)
+
+# Eligible genes (all genes tested, i.e., non-NA padj)
+elig_files <- c(
+  RAP1_leaf   = "/mnt/research/jjiang_plb/stric132/StRAP3/RNA-seq/DEGs/12.03.2026/RAP1_ko_leaf_elig_genes.tsv",
+  RAP3_stolon = "/mnt/research/jjiang_plb/stric132/StRAP3/RNA-seq/DEGs/12.03.2026/RAP3_ko_stolon_elig_genes.tsv",
+  RAP3_tuber  = "/mnt/research/jjiang_plb/stric132/StRAP3/RNA-seq/DEGs/12.03.2026/RAP3_ko_tuber_elig_genes.tsv"
+)
+
+stopifnot(identical(names(deg_files), names(elig_files)))
+```
+
+# GO TERM ENRICHMENT
+# 1. Parse InterProScan output
+The InterProScan TSV has no header and 15 columns (`-` = missing). Column 14 holds GO terms as
+`GO:0005515(InterPro)|GO:0004672(PANTHER)|...`; the tag in parentheses says which source assigned it
+(the InterPro entry's GO mapping, or the PANTHER family's GO annotation).
+```{r}
+ipr_cols <- c("protein_id", "md5", "length", "analysis", "sig_acc", "sig_desc",
+              "start", "end", "score", "status", "date",
+              "ipr_acc", "ipr_desc", "go_terms", "pathways")
+
+ipr <- read_tsv(ipr_file,
+                col_names = ipr_cols,
+                col_types = cols(.default = col_character()), # keep everything as text; we only need IDs
+                na = c("", "-"),                              # "-" = no value
+                quote = "")                                   # descriptions can contain stray quotes
+
+# Every protein that got at least one hit of any kind
+# (proteins with zero hits are not written to the TSV by InterProScan)
+all_scanned_genes <- unique(ipr$protein_id)
+length(all_scanned_genes)
+```
+
+## Gene → GO (direct annotations)
+```{r}
+gene2go_direct_raw <- ipr |>
+  filter(!is.na(go_terms)) |>
+  transmute(gene = protein_id, go_terms) |>
+  distinct() |>
+  # one row per GO term (split on "|")
+  separate_longer_delim(go_terms, delim = "|") |>
+  # "GO:0005515(InterPro)" -> GO = "GO:0005515", source = "InterPro"
+  separate_wider_regex(go_terms,
+                       patterns = c(GO = "GO:\\d{7}", "\\(", source = "[^)]+", "\\)")) |>
+  distinct(gene, GO) # the same gene-GO pair is usually reported by many signatures; keep it once
+
+gene2go_direct_raw
+n_distinct(gene2go_direct_raw$gene) # genes with >= 1 GO term
+n_distinct(gene2go_direct_raw$GO)   # distinct GO terms used
+```
+
+# 2. Clean GO IDs against GO.db
+GO IDs from InterProScan may be (a) current, (b) secondary/alternate IDs that were merged into
+another term, or (c) obsolete / newer than this GO.db release. (b) are re-mapped to their primary ID;
+(c) will be dropped (and counted, so I know how many were dropped).
+```{r}
+used_go <- unique(gene2go_direct_raw$GO)
+
+# Which IDs does GO.db know directly?
+known <- used_go[used_go %in% keys(GO.db, keytype = "GOID")]
+unknown <- setdiff(used_go, known)
+
+# Try to rescue unknown IDs via GO synonyms (secondary/alt IDs -> primary ID)
+syn <- if (length(unknown) > 0) AnnotationDbi::mget(unknown, GOSYNONYM, ifnotfound = NA) else list()
+go_remap <- tibble(GO = names(syn),
+                   GO_primary = map_chr(syn, \(x) if (isS4(x)) AnnotationDbi::GOID(x) else NA_character_)) |>
+  bind_rows(tibble(GO = known, GO_primary = known))
+
+cat("GO IDs used by InterProScan:", length(used_go), "\n",
+    "  recognized by GO.db:      ", length(known), "\n",
+    "  re-mapped via synonyms:   ", sum(!is.na(go_remap$GO_primary) & go_remap$GO != go_remap$GO_primary), "\n",
+    "  dropped (obsolete/new):   ", sum(is.na(go_remap$GO_primary)), "\n")
+
+# Ontology (BP/MF/CC) of every primary ID
+go_ontology <- AnnotationDbi::select(GO.db,
+                                     keys = unique(na.omit(go_remap$GO_primary)),
+                                     columns = "ONTOLOGY", keytype = "GOID") |>
+  as_tibble() |>
+  dplyr::rename(GO = GOID)
+
+# Cleaned direct annotations, labelled by ontology
+gene2go_direct <- gene2go_direct_raw |>
+  inner_join(go_remap, by = "GO") |>
+  filter(!is.na(GO_primary)) |>
+  transmute(gene, GO = GO_primary) |>
+  inner_join(go_ontology, by = "GO") |>
+  distinct(ONTOLOGY, gene, GO)
+
+# How many GO terms of each type of ontology, and applied to how many genes?
+gene2go_direct |> group_by(ONTOLOGY) |> summarise(n_genes = n_distinct(gene), n_terms = n_distinct(GO))
+```
+
+# 3. Propagate annotations up the GO graph
+If gene X is annotated to "protein serine/threonine kinase activity", it is implicitly also annotated
+to "protein kinase activity", "kinase activity", "catalytic activity", etc. Without this step, broad and
+mid-level terms would look badly under-annotated and enrichment results would be misleading.
+`GO.db` stores, for each term, its full set of ancestors within the same ontology (via is_a / part_of relations).
+```{r}
+# For a vector of GO IDs from one ontology, return a table: GO -> each ancestor (incl. the term itself)
+get_ancestors <- function(ids, ont) {
+  anc_map <- switch(ont, BP = GOBPANCESTOR, MF = GOMFANCESTOR, CC = GOCCANCESTOR)
+  AnnotationDbi::mget(ids, anc_map, ifnotfound = NA) |>
+    enframe(name = "GO", value = "ancestor") |>
+    unnest_longer(ancestor) |>
+    filter(!is.na(ancestor), ancestor != "all") |>   # "all" is GO.db's artificial root
+    bind_rows(tibble(GO = ids, ancestor = ids)) |>    # a term counts as its own "ancestor"
+    distinct()
+}
+
+go_ancestors <- split(gene2go_direct$GO, gene2go_direct$ONTOLOGY) |>
+  map(unique) |>
+  imap(get_ancestors) |>
+  list_rbind(names_to = "ONTOLOGY")
+
+# Propagated gene -> GO table (one row per gene per term, incl. all ancestor terms)
+gene2go <- gene2go_direct |>
+  inner_join(go_ancestors, by = c("ONTOLOGY", "GO"), relationship = "many-to-many") |>
+  distinct(ONTOLOGY, GO = ancestor, gene)
+
+# How many GO terms of each type of ontology (including GO term ancestors this time), and applied to how many genes?
+gene2go |> group_by(ONTOLOGY) |> summarise(n_genes = n_distinct(gene), n_terms = n_distinct(GO), n_pairs = n())
+```
+
+## clusterProfiler inputs: TERM2GENE and TERM2NAME
+`enricher()` wants a two-column data frame `TERM2GENE` (term, gene) and optionally `TERM2NAME` (term, name).
+One `TERM2GENE` per ontology, so that BP, MF and CC are tested (and multiple-testing corrected) separately.
+```{r}
+onts <- c("BP", "MF", "CC")
+
+# A list of three two-column (GO term + gene) dfs: 1 for BP, one for MF, and one for CC
+TERM2GENE <- map(set_names(onts), \(o) {
+  gene2go |>
+    filter(ONTOLOGY == o) |>
+    transmute(term = GO, gene) |>
+    as.data.frame()
+})
+
+# Human-readable term names for every term that appears
+TERM2NAME <- AnnotationDbi::select(GO.db, keys = unique(gene2go$GO),
+                                   columns = "TERM", keytype = "GOID") |>
+  transmute(term = GOID, name = TERM)
+
+map(TERM2GENE, head)
+head(TERM2NAME)
+```
+
+# 4. Build the universe (background), one per DEG analysis
+The universe should be **every gene that could have ended up in a DEG set AND could have been counted as
+annotated**. So, for each DEG analysis (comparison) and each ontology:
+
+universe = genes **tested** in that DEG analysis (the eligible-genes file: non-`NA` `padj` in the raw
+`DESeq2::results()`) ∩ genes with **≥1 GO term** in that ontology.
+
+Leaf, stolon and tuber express (and therefore test) different genes, so each comparison gets its own universe.
+```{r}
+# Genes tested per comparison (single-column, headerless TSV -> character vector of gene IDs)
+tested_genes <- map(elig_files, readLines)
+
+# universe$<comparison>$<BP|MF|CC>
+universe <- map(tested_genes, \(tested) {
+  map(set_names(onts), \(o) intersect(tested, TERM2GENE[[o]]$gene))
+})
+
+lengths(tested_genes)  # should match the gene counts noted in the DEG Rmd
+map(universe, lengths) # genes per comparison that are tested AND GO-annotated, per ontology
+```
+
+# 5. Gene sets
+Built straight from the DEG results files: for each comparison, all DEGs plus up- and down-regulated DEGs
+separately (KO vs. WT), since lumping both directions together can hide direction-specific signal.
+```{r}
+# Lists of DE gene IDs: gene_sets$<comparison>$<all|up|down>
+gene_sets <- map(deg_files, \(f) {
+  deg <- read_tsv(f, show_col_types = FALSE)
+  list(all  = deg$gene_ID,
+       up   = deg$gene_ID[deg$log2FoldChange > 0],
+       down = deg$gene_ID[deg$log2FoldChange < 0])
+})
+
+# Lists of full DEG info (log2FC, p-vals, etc.)
+full_deg_info <- map(deg_files, \(f) {
+  deg <- read_tsv(f, show_col_types = FALSE)
+})
+
+# How many genes in each set are usable (in that comparison's universe) for each ontology?
+# Genes without GO annotation are silently ignored by enricher(), so check this.
+imap(gene_sets, \(sets, comp) {
+  imap(sets, \(g, dir) tibble(
+    comparison   = comp,
+    direction    = dir,
+    n_genes      = length(g),
+    n_not_tested = sum(!g %in% tested_genes[[comp]]), # sanity check: should be 0
+    in_univ_BP   = sum(g %in% universe[[comp]]$BP),
+    in_univ_MF   = sum(g %in% universe[[comp]]$MF),
+    in_univ_CC   = sum(g %in% universe[[comp]]$CC)
+  )) |> list_rbind()
+}) |> list_rbind()
+```
+
+# 6. Perform enrichment
+## Settings
+```{r}
+# Tweak thresholds here
+enrich_args <- list(
+  pvalueCutoff  = 0.05,
+  pAdjustMethod = "BH",
+  qvalueCutoff  = 0.2,
+  minGSSize     = 10,   # ignore terms with < 10 annotated genes in the universe (too specific / unstable)
+  maxGSSize     = 500   # ignore terms with > 500 genes (too broad to be informative)
+)
+```
+
+## One gene set at a time: `enricher()`
+One test per comparison × direction × ontology; each gene set is always tested against **its own
+comparison's** universe. Results are stored in a table with one row per test (`res` = the enrichResult object).
+```{r}
+# Build function to perform enrichment all at once
+run_enrich <- function(genes, comp, ont) {
+  do.call(enricher, c(list(gene      = genes,
+                           universe  = universe[[comp]][[ont]],
+                           TERM2GENE = TERM2GENE[[ont]],
+                           TERM2NAME = TERM2NAME),
+                      enrich_args))
+}
+
+# Call function: perform GO term enrichment in each comparison (i.e., RAP1_leaf, RAP3_stolon, and RAP3_tuber) in each direction (i.e., all genes, only upregulated, and only downregulated) for each ontology type (i.e., BP, MF, and CC)
+enrich <- expand_grid(comparison = names(gene_sets),
+                   direction  = c("all", "up", "down"),
+                   ontology   = onts) |>
+  mutate(res = pmap(list(comparison, direction, ontology),
+                    \(comp, dir, ont) run_enrich(gene_sets[[comp]][[dir]], comp, ont)))
+
+# Tidy table of all significant results
+# NOTE: enricher() returns NULL when no gene maps to any term; those rows are dropped by unnest()
+enrich_table <- enrich |>
+  mutate(res = map(res, \(r) if (is.null(r)) NULL else as_tibble(as.data.frame(r)))) |>
+  unnest(res)
+
+enrich_table
+enrich_table |> dplyr::count(comparison, direction, ontology, name = "n_sig_terms")
+```
+
+## Plotting functions
+Each function pulls one result out of the results tables above and returns a ggplot object (or `NULL`, with a
+message, if that test had no significant terms), so every plot can be stored under its own name and called up later.
+```{r}
+# Dot plot of one enricher() result: one comparison x one direction x one ontology
+plot_enrich <- function(comp, dir, ont, n_terms = 20) {
+  res <- enrich |>
+    filter(comparison == comp, direction == dir, ontology == ont) |>
+    pull(res) |>
+    pluck(1)
+
+  # enricher() returns NULL if no gene maps to any term; also skip results with no significant terms
+  if (is.null(res) || nrow(as.data.frame(res)) == 0) {
+    message(comp, " (", dir, "), GO ", ont, ": no significant terms; returning NULL")
+    return(NULL)
+  }
+
+  dotplot(res, showCategory = n_terms) +
+    ggtitle(paste0(comp, " (", dir, "): GO ", ont))
+}
+
+# Dot plot of one compareCluster() result (up vs. down side by side): one comparison x one ontology
+plot_updown <- function(comp, ont, n_terms = 10) {
+  res <- updown |>
+    filter(comparison == comp, ontology == ont) |>
+    pull(res) |>
+    pluck(1)
+
+  if (is.null(res) || nrow(as.data.frame(res)) == 0) {
+    message(comp, " (up vs. down), GO ", ont, ": no significant terms; returning NULL")
+    return(NULL)
+  }
+
+  dotplot(res, showCategory = n_terms) +
+    ggtitle(paste0(comp, ": GO ", ont, ", up vs. down"))
+}
+```
+
+## Plots per gene set
+
+### RAP1-KO Leaf
+```{r}
+RAP1_leaf_all_BP_dotplot  <- plot_enrich("RAP1_leaf", "all",  "BP")
+RAP1_leaf_all_MF_dotplot  <- plot_enrich("RAP1_leaf", "all",  "MF")
+RAP1_leaf_all_CC_dotplot  <- plot_enrich("RAP1_leaf", "all",  "CC")
+RAP1_leaf_up_BP_dotplot   <- plot_enrich("RAP1_leaf", "up",   "BP")
+RAP1_leaf_up_MF_dotplot   <- plot_enrich("RAP1_leaf", "up",   "MF")
+RAP1_leaf_up_CC_dotplot   <- plot_enrich("RAP1_leaf", "up",   "CC")
+RAP1_leaf_down_BP_dotplot <- plot_enrich("RAP1_leaf", "down", "BP")
+RAP1_leaf_down_MF_dotplot <- plot_enrich("RAP1_leaf", "down", "MF")
+RAP1_leaf_down_CC_dotplot <- plot_enrich("RAP1_leaf", "down", "CC")
+```
+
+### RAP3-KO Stolon
+```{r}
+RAP3_stolon_all_BP_dotplot  <- plot_enrich("RAP3_stolon", "all",  "BP")
+RAP3_stolon_all_MF_dotplot  <- plot_enrich("RAP3_stolon", "all",  "MF")
+RAP3_stolon_all_CC_dotplot  <- plot_enrich("RAP3_stolon", "all",  "CC")
+RAP3_stolon_up_BP_dotplot   <- plot_enrich("RAP3_stolon", "up",   "BP")
+RAP3_stolon_up_MF_dotplot   <- plot_enrich("RAP3_stolon", "up",   "MF")
+RAP3_stolon_up_CC_dotplot   <- plot_enrich("RAP3_stolon", "up",   "CC")
+RAP3_stolon_down_BP_dotplot <- plot_enrich("RAP3_stolon", "down", "BP")
+RAP3_stolon_down_MF_dotplot <- plot_enrich("RAP3_stolon", "down", "MF")
+RAP3_stolon_down_CC_dotplot <- plot_enrich("RAP3_stolon", "down", "CC")
+```
+
+### RAP3-KO Tuber
+```{r}
+RAP3_tuber_all_BP_dotplot  <- plot_enrich("RAP3_tuber", "all",  "BP")
+RAP3_tuber_all_MF_dotplot  <- plot_enrich("RAP3_tuber", "all",  "MF")
+RAP3_tuber_all_CC_dotplot  <- plot_enrich("RAP3_tuber", "all",  "CC")
+RAP3_tuber_up_BP_dotplot   <- plot_enrich("RAP3_tuber", "up",   "BP")
+RAP3_tuber_up_MF_dotplot   <- plot_enrich("RAP3_tuber", "up",   "MF")
+RAP3_tuber_up_CC_dotplot   <- plot_enrich("RAP3_tuber", "up",   "CC")
+RAP3_tuber_down_BP_dotplot <- plot_enrich("RAP3_tuber", "down", "BP")
+RAP3_tuber_down_MF_dotplot <- plot_enrich("RAP3_tuber", "down", "MF")
+RAP3_tuber_down_CC_dotplot <- plot_enrich("RAP3_tuber", "down", "CC")
+```
+
+# Investigate genes in enriched categories
+## RAP3_tuber_up_BP
+### Response to oxidative stress (GO:0006979)
+```{r}
+GO_0006979_RAP3_tuber_up_BP <- enrich_table |>
+  filter(comparison == "RAP3_tuber" & direction == "up" & ontology == "BP" & ID == "GO:0006979") |>
+  separate_wider_delim(cols = geneID,
+                       delim = "/",
+                       names_sep = "_") |>
+  dplyr::select(contains("geneID")) |>
+  pivot_longer(cols = everything(),
+               names_to = "order",
+               values_to = "geneID") |>
+  distinct(geneID) |>
+  left_join(jan_funcanno, by = "geneID")
+```
+
+### Cell wall organization or biogenesis (GO:0071554)
+```{r}
+GO_0071554_RAP3_tuber_up_BP <- enrich_table |>
+  filter(comparison == "RAP3_tuber" & direction == "up" & ontology == "BP" & ID == "GO:0071554") |>
+  separate_wider_delim(cols = geneID,
+                       delim = "/",
+                       names_sep = "_") |>
+  dplyr::select(contains("geneID")) |>
+  pivot_longer(cols = everything(),
+               names_to = "order",
+               values_to = "geneID") |>
+  distinct(geneID) |>
+  left_join(jan_funcanno, by = "geneID")
+```
+
+### Defense response (GO:0006952)
+```{r}
+GO_0006952_RAP3_tuber_up_BP <- enrich_table |>
+  filter(comparison == "RAP3_tuber" & direction == "up" & ontology == "BP" & ID == "GO:0006952") |>
+  separate_wider_delim(cols = geneID,
+                       delim = "/",
+                       names_sep = "_") |>
+  dplyr::select(contains("geneID")) |>
+  pivot_longer(cols = everything(),
+               names_to = "order",
+               values_to = "geneID") |>
+  distinct(geneID) |>
+  left_join(jan_funcanno, by = "geneID")
+```
+
+## RAP1_leaf_up_BP
+### Response to hormone (GO:0009725)
+```{r}
+GO_0009725_RAP1_leaf_up_BP <- enrich_table |>
+  filter(comparison == "RAP1_leaf" & direction == "up" & ontology == "BP" & ID == "GO:0009725") |>
+  separate_wider_delim(cols = geneID,
+                       delim = "/",
+                       names_sep = "_") |>
+  dplyr::select(contains("geneID")) |>
+  pivot_longer(cols = everything(),
+               names_to = "order",
+               values_to = "geneID") |>
+  distinct(geneID) |>
+  left_join(jan_funcanno, by = "geneID")
+```
+
+### Response to organic substance (GO:0010033)
+```{r}
+GO_0010033_RAP1_leaf_up_BP <- enrich_table |>
+  filter(comparison == "RAP1_leaf" & direction == "up" & ontology == "BP" & ID == "GO:0010033") |>
+  separate_wider_delim(cols = geneID,
+                       delim = "/",
+                       names_sep = "_") |>
+  dplyr::select(contains("geneID")) |>
+  pivot_longer(cols = everything(),
+               names_to = "order",
+               values_to = "geneID") |>
+  distinct(geneID) |>
+  left_join(jan_funcanno, by = "geneID")
+```
+Mostly the same genes as *Response to hormone (GO:0009725)*.
+
+### Response to oxidative stress (GO:0006979)
+```{r}
+GO_0006979_RAP1_leaf_up_BP <- enrich_table |>
+  filter(comparison == "RAP1_leaf" & direction == "up" & ontology == "BP" & ID == "GO:0006979") |>
+  separate_wider_delim(cols = geneID,
+                       delim = "/",
+                       names_sep = "_") |>
+  dplyr::select(contains("geneID")) |>
+  pivot_longer(cols = everything(),
+               names_to = "order",
+               values_to = "geneID") |>
+  distinct(geneID) |>
+  left_join(jan_funcanno, by = "geneID")
+```
+
+## RAP1_leaf_down_BP
+### Lipid biosynthetic process (GO:GO:0008610)
+```{r}
+GO_0008610_RAP1_leaf_down_BP <- enrich_table |>
+  filter(comparison == "RAP1_leaf" & direction == "down" & ontology == "BP" & ID == "GO:0008610") |>
+  separate_wider_delim(cols = geneID,
+                       delim = "/",
+                       names_sep = "_") |>
+  dplyr::select(contains("geneID")) |>
+  pivot_longer(cols = everything(),
+               names_to = "order",
+               values_to = "geneID") |>
+  distinct(geneID) |>
+  left_join(jan_funcanno, by = "geneID")
+```
+
+
+
+## Up vs. down side by side: `compareCluster()`
+Same test as above, but up- and down-regulated DEGs of one comparison are combined into one dot plot.
+Only gene sets from the **same** comparison are compared, so they correctly share one universe.
+```{r}
+updown <- expand_grid(comparison = names(gene_sets), ontology = onts) |>
+  mutate(res = map2(comparison, ontology, \(comp, ont) {
+    tryCatch(
+      do.call(compareCluster, c(list(geneClusters = gene_sets[[comp]][c("up", "down")],
+                                     fun          = "enricher",
+                                     universe     = universe[[comp]][[ont]],
+                                     TERM2GENE    = TERM2GENE[[ont]],
+                                     TERM2NAME    = TERM2NAME),
+                                enrich_args)),
+      # compareCluster() errors if neither gene set has any significant term
+      error = \(e) { message(comp, " / ", ont, ": ", conditionMessage(e)); NULL }
+    )
+  }))
+```
+
+Make plots
+```{r}
+RAP1_leaf_updown_BP_dotplot   <- plot_updown("RAP1_leaf",   "BP")
+RAP1_leaf_updown_MF_dotplot   <- plot_updown("RAP1_leaf",   "MF")
+RAP1_leaf_updown_CC_dotplot   <- plot_updown("RAP1_leaf",   "CC")
+RAP3_stolon_updown_BP_dotplot <- plot_updown("RAP3_stolon", "BP")
+RAP3_stolon_updown_MF_dotplot <- plot_updown("RAP3_stolon", "MF")
+RAP3_stolon_updown_CC_dotplot <- plot_updown("RAP3_stolon", "CC")
+RAP3_tuber_updown_BP_dotplot  <- plot_updown("RAP3_tuber",  "BP")
+RAP3_tuber_updown_MF_dotplot  <- plot_updown("RAP3_tuber",  "MF")
+RAP3_tuber_updown_CC_dotplot  <- plot_updown("RAP3_tuber",  "CC")
+```
+
+
+# OVERLAP DEG SETS W/ KNOWN/PROPOSED TUBERIZATION GENES
+Use `gene_sets` object above (nested list of gene IDs).
+## RAP1-KO Leaf
+### Up
+```{r}
+RAP1_ko_leaf_up_tubgenes <- tuberization_genes |>
+  filter(Janv1.1_ID %in% gene_sets$RAP1_leaf$up)
+RAP1_ko_leaf_up_tubgenes
+```
+TOC1 and StGA2ox1 upregulated in leaves.
+
+### Down
+```{r}
+RAP1_ko_leaf_down_tubgenes <- tuberization_genes |>
+  filter(Janv1.1_ID %in% gene_sets$RAP1_leaf$down)
+RAP1_ko_leaf_down_tubgenes
+```
+IT1/BRC1b downregulated in leaves.
+
+## RAP3-KO Stolon
+### Up
+```{r}
+RAP3_ko_stolon_up_tubgenes <- tuberization_genes |>
+  filter(Janv1.1_ID %in% gene_sets$RAP3_stolon$up)
+RAP3_ko_stolon_up_tubgenes
+```
+None.
+
+### Down
+```{r}
+RAP3_ko_stolon_down_tubgenes <- tuberization_genes |>
+  filter(Janv1.1_ID %in% gene_sets$RAP3_stolon$down)
+RAP3_ko_stolon_down_tubgenes
+```
+None.
+
+## RAP3-KO Tuber
+### Up
+```{r}
+RAP3_ko_tuber_up_tubgenes <- tuberization_genes |>
+  filter(Janv1.1_ID %in% gene_sets$RAP3_tuber$up)
+RAP3_ko_tuber_up_tubgenes
+```
+BEL11 and SWEET11-like upregulated in tubers.
+
+### Down
+```{r}
+RAP3_ko_tuber_down_tubgenes <- tuberization_genes |>
+  filter(Janv1.1_ID %in% gene_sets$RAP3_tuber$down)
+RAP3_ko_tuber_down_tubgenes
+```
+StGA2ox1 downregulated in tubers.
+
+# TOP-MOST DEGs per comparison? What are they?
+Generate list of functionally-annotated genes, and manually take a peek at the top ~25 or so genes.
+
+## RAP1-KO Leaf
+```{r}
+funcDEGs_RAP1_ko_leaf <- full_deg_info$RAP1_leaf |>
+  left_join(jan_funcanno, join_by("gene_ID" == "geneID")) |>
+  dplyr::select(gene_ID, log2FoldChange, padj, description)
+funcDEGs_RAP1_ko_leaf
+```
+
+## RAP3-KO Stolon
+```{r}
+funcDEGs_RAP3_ko_stolon <- full_deg_info$RAP3_stolon |>
+  left_join(jan_funcanno, join_by("gene_ID" == "geneID")) |>
+  dplyr::select(gene_ID, log2FoldChange, padj, description)
+funcDEGs_RAP3_ko_stolon
+```
+
+## RAP3-KO Tuber
+```{r}
+funcDEGs_RAP3_ko_tuber <- full_deg_info$RAP3_tuber |>
+  left_join(jan_funcanno, join_by("gene_ID" == "geneID")) |>
+  dplyr::select(gene_ID, log2FoldChange, padj, description)
+funcDEGs_RAP3_ko_tuber
+```
+Six SWEET transporters (description = Nodulin MtN3 family protein)! Common names derived from Table S2 of [Lauschke et al., 2025 (Plant Physiology)](https://doi.org/10.1093/plphys/kiae602)
+1. SWEET11b: Soltu.Jan_v1.1.03G021100.1; Soltu.DM.03G019570.1
+2. SWEET11c: Soltu.Jan_v1.1.06G029240.1; Soltu.DM.06G027950.1
+3. SWEET10c: Soltu.Jan_v1.1.03G021640.2; Soltu.DM.03G020070.1
+4. SWEET1e OR SWEET1g: Soltu.Jan_v1.1.06G019260.2; Soltu.DM.06G017730.2
+5. SWEET10b: Soltu.Jan_v1.1.03G021660.3; Soltu.DM.03G020080.2
+6. SWEET2b: Soltu.Jan_v1.1.03G000610.1; Soltu.DM.03G000980.1
+
+# Side analysis: WRKY TFs upregulated in *rap3* tubers
+I am interested in further studying 24 WRKY TFs upregulated in *rap3* tubers. What are they?
+```{r}
+# Upregulated WRKYs
+wrky_rap3_tuber_up <- funcDEGs_RAP3_ko_tuber |>
+  filter(str_detect(description, "WRKY")) |>
+  dplyr::select(gene_ID)
+wrky_rap3_tuber_up
+
+# Check: Any downregulated WRKYs?
+wrky_rap3_tuber_down <- funcDEGs_RAP3_ko_tuber |>
+  filter(str_detect(description, "WRKY")) |>
+  filter(log2FoldChange < 0) |>
+  dplyr::select(gene_ID)
+wrky_rap3_tuber_down # no downregulated WRKYs . . . so, all DE WRKYs are upregulated.
+```
+
+
+
+For motif enrichment analysis, get list of 24 non-DEG WRKY genes (control group).
+```{r}
+# Get tibble list for eligible RAP3 tuber gene IDs
+RAP3_tuber_elig_genes <- as_tibble(tested_genes$RAP3_tuber) |>
+  dplyr::rename("geneID" = "value")
+
+non_DEG_WRKYs_24 <- jan_funcanno |>
+  filter(str_detect(description, "WRKY")) |> # get all WRKY genes in Jan
+  filter(geneID %in% RAP3_tuber_elig_genes$geneID) |> # filter to only those eligible for consideration
+  filter(!geneID %in% wrky_rap3_tuber_up$gene_ID) |> # filter out upregulated WRKYs
+  slice_sample(prop = 1) |> # shuffle rows
+  slice_head(n = 24) |> # get 24 WRKYs
+  dplyr::select(geneID)
+  
+non_DEG_WRKYs_24
+```
+
+
+# Save files/plots
+## Gene-GO term maps
+```{r}
+write_tsv(gene2go_direct, file.path(out_dir, "Janv1.1_gene2GO_direct.tsv"))
+write_tsv(gene2go,        file.path(out_dir, "Janv1.1_gene2GO_propagated.tsv"))
+```
+
+## GO enrichment results (tidy table)
+```{r}
+write_tsv(enrich_table, file.path(out_dir, "GO_Enrich_results_significant.tsv"))
+```
+
+## Functionally annotated lists of DEGs
+```{r}
+write_tsv(funcDEGs_RAP1_ko_leaf,
+          file.path(out_dir,
+                    "funcDEGS_rap1_leaf.tsv"))
+
+write_tsv(funcDEGs_RAP3_ko_stolon,
+          file.path(out_dir,
+                    "funcDEGS_rap3_stolon.tsv"))
+
+write_tsv(funcDEGs_RAP3_ko_tuber,
+          file.path(out_dir,
+                    "funcDEGS_rap3_tuber.tsv"))
+```
+
+
+## GO enrichment dot plots
+Saves every `*_dotplot` object as an SVG named after the object (`NULL` plots, i.e., no significant terms, are skipped).
+```{r}
+dotplots <- mget(ls(pattern = "_dotplot$")) |> compact()
+
+iwalk(dotplots, \(p, name) {
+  ggsave(file.path(out_dir, paste0(name, ".svg")), p, device = "svg", width = 10, height = 8)
+})
+```
+
+## Save simple lists of WRKY TFs upregulated in *rap3* up-DEGs & non-DEG WRKYs
+```{r}
+# List of 24 upregulated WRKYs
+write_tsv(wrky_rap3_tuber_up, file.path(out_dir, "WRKY_rap3_Tuber_Up-DEGs.tsv"),
+          col_names = FALSE)
+
+# List of 24 non-DEG WRKYs (from updates added on 12.17.2026)
+write_tsv(non_DEG_WRKYs_24, file.path(out_dir, "non-DEG_WRKYs_24.tsv"),
+          col_names = FALSE)
+```
+
+
+
+# Session info
+```{r}
+sessionInfo()
+```

@@ -1,0 +1,180 @@
+---
+title: "Cladogram visualization from untrimmed MAFFT alignment & tree built with IQ-TREE
+  + heatmap of potato TOE genes"
+author: "Luke W. Strickland"
+date: "2026-01-23"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## Packages
+```{r cars}
+library(ape)
+library(ggtree)
+library(tidyverse)
+library(RColorBrewer)
+library(showtext)
+showtext_auto()
+font_add_google("Inter", "inter")
+```
+
+## Files
+```{r}
+# Tree (produced by IQ-TREE)
+toe_tree <- read.tree(file = "/mnt/gs21/scratch/stric132/Otava_ASE/Brose_Atlantic_expression_atlas/TOE_Analysis_01.06.2026/TOE_Potato_Tree_IQTREE2_01.23.2026/IQTREE2_MFP_B1000_MAFFT_TOE-like_prots_untrim_01.23.2026/IQTREE2_MFP_B1000_MAFFT_TOE-like_prots_untrim.treefile")
+# TSV for expression heatmap (WILL BE ADJUSTED TO ONLY INCLUDE ACTUAL TOE-LIKE GENES)
+toe_ordered_peak_exp <- read_tsv("/mnt/gs21/scratch/stric132/Otava_ASE/Brose_Atlantic_expression_atlas/AtlanticExp_Heatmaps_12.19.2025/toe_ordered_peak_exp.01.16.2026.tsv",
+                                 col_names = TRUE)
+```
+## Construct cladogram using tree produced by IQ-TREE
+```{r}
+# Root Arabidopsis genes (TOE1/TOE2) as outgroup
+toe_tree_rooted <- root(toe_tree,
+                        outgroup = c("AT5G60120.2", "AT2G28550.3"),
+                        resolve.root = TRUE)
+
+# Construct cladogram (tip labels included)
+toe_clad <- ggtree(toe_tree_rooted, branch.length = "none") +
+  geom_tiplab(size = 3) +
+  geom_nodelab(aes(label = label),
+               hjust = -0.3,
+               nudge_x = 0.01,
+               size = 2.5) +
+  scale_x_continuous(expand = expansion(mult = c(0.02, 0.3))) # expand x-axis to include gene IDs on longer branch
+toe_clad
+
+# Construct cladogram (no tip labels)
+toe_clad_notip <- ggtree(toe_tree_rooted, branch.length = "none") +
+  geom_nodelab(aes(label = label),
+               hjust = -0.3,
+               nudge_x = 0.01,
+               size = 2.5)
+toe_clad_notip
+```
+Save these plots as SVG images:
+```{r}
+# Tip labels included
+ggsave(filename = "/mnt/gs21/scratch/stric132/Otava_ASE/Brose_Atlantic_expression_atlas/TOE_Analysis_01.06.2026/TOE_Potato_Tree_IQTREE2_01.23.2026/IQTREE2_MFP_B1000_MAFFT_TOE-like_prots_untrim_01.23.2026/TOE_clad_01.23.2026.svg",
+       plot = toe_clad,
+       device = "svg",
+       height = 7,
+       width = 7)
+# No tip labels
+ggsave(filename = "/mnt/gs21/scratch/stric132/Otava_ASE/Brose_Atlantic_expression_atlas/TOE_Analysis_01.06.2026/TOE_Potato_Tree_IQTREE2_01.23.2026/IQTREE2_MFP_B1000_MAFFT_TOE-like_prots_untrim_01.23.2026/TOE_clad_no_tiplabel_01.23.2026.svg",
+       plot = toe_clad_notip,
+       device = "svg",
+       height = 7,
+       width = 7)
+```
+
+## Heatmap visualization
+To begin, I must remove some genes from this list. My filtering criteria was insufficient and this drew out some genes that weren't true TOE-like genes. Turns out, all the genes I am not interested in are on chromosome 3, and none of the genes I am actually interested in on are this chromosome. So I can use chromosome 3 as a true filter to discard the non-TOE genes. This should result in 19 Atlantic alleles representing 5 TOE-like potato genes.
+```{r}
+toe_exp_correct <- toe_ordered_peak_exp |>
+  filter(!str_detect(Gene_ID, "Soltu.Atl_v3.03")) # remove non-TOE genes on chromosome 3
+
+toe_exp_correct |>
+  distinct(Gene_ID) |>
+  nrow() # 19 Atlantic alleles
+```
+
+Let's save this, just in case I'd like it for future reference.
+```{r}
+write_tsv(toe_exp_correct,
+          file = "/mnt/gs21/scratch/stric132/Otava_ASE/Brose_Atlantic_expression_atlas/TOE_Analysis_01.06.2026/TOE_Potato_Tree_IQTREE2_01.23.2026/IQTREE2_MFP_B1000_MAFFT_TOE-like_prots_untrim_01.23.2026/TOE_potato_genes_expr_zscores_01.23.2026.tsv",
+          col_names = TRUE)
+```
+
+Next, I can modify the tibble that will serve as the input for the expression z-score heatmap, simplifying it & adding the Arabidopsis genes with an expression value of NA (or, more precisely for numerics/doubles, NA_real_). To do this, I will use tidyr::crossing() with bind_rows(). crossing() can create all possible combinations for the defined columns (in this case, GeneID and Condition). Then, the Tissue column will be recreated based on Condition with case_when().
+```{r}
+toe_exp_outgroup <- toe_exp_correct |>
+  select(Gene_ID, Condition, Z.clipped) |> # only retain necessary columns, as rows will be reorder based on cladogram order
+  bind_rows(crossing(Gene_ID = c("AT5G60120.2", "AT2G28550.3"),
+                   Condition = unique(toe_ordered_peak_exp$Condition)) |>
+              mutate(Z.clipped = NA_real_)) |> # add necessary data for Arabidopsis TOE orthologs (outgroup)
+  mutate(Tissue = case_when(
+    str_detect(Condition, "Stolon") ~ "Stolon",
+    str_detect(Condition, "Tuber") ~ "Tuber",
+    str_detect(Condition, "Sprout") ~ "Sprout",
+    str_detect(Condition, "Stem") ~ "Stem",
+    str_detect(Condition, "am|pm") ~ "Leaf (Timecourse)",
+    str_detect(Condition, "Leaf") & str_detect(Condition, "Control") ~ "Leaf (Control)",
+    str_detect(Condition, "Leaf") & str_detect(Condition, "Treatment") ~ "Leaf (Stress Treatments)",
+    str_detect(Condition, "Root") ~ "Root",
+    str_detect(Condition, "Flower") ~ "Flower",
+    str_detect(Condition, "Fruit") ~ "Fruit"
+  )) |> # add on Tissue column accordingly
+  mutate(Tissue = factor(Tissue,
+                         levels = c("Stolon", "Tuber", "Sprout", "Stem",
+                                    "Leaf (Timecourse)", "Leaf (Control)", "Leaf (Stress Treatments)",
+                                    "Root", "Flower", "Fruit"))) # factor
+```
+
+From this, we can construct an initial heatmap.
+```{r}
+toe_exp_outgroup_heat <- ggplot(toe_exp_outgroup, aes(x = Condition, y = Gene_ID)) +
+  geom_tile(aes(fill = Z.clipped)) +
+  facet_grid(.~ Tissue, scales = "free", space = "free") +
+  scale_fill_gradientn(colors = rev(brewer.pal(11, "RdBu"))) +
+  labs(x = NULL,
+       y = "Genes",
+       fill = "z-score") +
+  theme_minimal() +
+  theme(axis.title.y = element_text(),
+        axis.ticks.y = element_blank(),
+        #axis.text.y = element_blank(),
+        axis.text.x = element_blank(),
+        strip.text.x = element_blank(),
+        strip.background = element_blank(),
+        text = element_text(family = "inter"),
+        legend.position = "top",
+        panel.spacing = unit(0.5, "lines"))
+toe_exp_outgroup_heat
+```
+Looks good! Arabidopsis genes are included in the heatmap, but no expression is label for them, as intended. But this is not the final form. I will order the rows (genes) in the same order as the cladogram from top to bottom, then replot this heatmap so the genes can line up.
+
+```{r}
+clad_order <- toe_clad$data |>
+  filter(isTip) |>
+  arrange(y) |>
+  pull(label) # extract the order of the cladogram
+
+toe_exp_outgroup_clad_order <- toe_exp_outgroup |>
+  mutate(Gene_ID = factor(Gene_ID, levels = clad_order)) # implement new order
+```
+
+Now we can use this newly reordered expression dataset to plot the heatmap.
+```{r}
+toe_exp_outgroup_clad_order_heat <- ggplot(toe_exp_outgroup_clad_order, aes(x = Condition, y = Gene_ID)) +
+  geom_tile(aes(fill = Z.clipped)) +
+  facet_grid(.~ Tissue, scales = "free", space = "free") +
+  scale_fill_gradientn(colors = rev(brewer.pal(11, "RdBu"))) +
+  labs(x = NULL,
+       #y = "Genes",
+       y = NULL,
+       fill = "z-score") +
+  theme_minimal() +
+  theme(axis.title.y = element_text(),
+        axis.ticks.y = element_blank(),
+        #axis.text.y = element_blank(),
+        axis.text.x = element_blank(),
+        strip.text.x = element_blank(),
+        strip.background = element_blank(),
+        text = element_text(family = "inter"),
+        legend.position = "top",
+        panel.spacing = unit(0.5, "lines"))
+toe_exp_outgroup_clad_order_heat
+```
+Now we can save this heatmap. Import this heatmap and the cladogram into Adobe Illustrator, and pray to the gods that I can get them to line up nicely and make a pretty figure!
+```{r}
+ggsave(filename = "/mnt/gs21/scratch/stric132/Otava_ASE/Brose_Atlantic_expression_atlas/TOE_Analysis_01.06.2026/TOE_Potato_Tree_IQTREE2_01.23.2026/IQTREE2_MFP_B1000_MAFFT_TOE-like_prots_untrim_01.23.2026/TOE_potato_genes_clad_ordered_heatmap_01.23.2026.svg",
+       plot = toe_exp_outgroup_clad_order_heat,
+       device = "svg",
+       height = 7,
+       width = 7)
+```
+
+

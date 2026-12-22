@@ -1,0 +1,669 @@
+---
+title: "Parse Atlantic expression atlas + make gene expression heatmaps (co-expression modules of interest & TOE1-like genes)"
+author: "Luke W. Strickland"
+date: "2025-12-18"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+# Keep the same working directory for ALL chunks (knitr otherwise resets setwd() after each chunk)
+knitr::opts_knit$set(root.dir = "/mnt/gs21/scratch/stric132/Otava_ASE/Brose_Atlantic_expression_atlas/")
+```
+
+Expression atlas from Brose et al., 2025: https://doi.org/10.1111/tpj.70557
+
+Date last modified: 12.23.2025
+
+# Packages
+```{r}
+library(tidyverse)
+library(readxl)
+library(pheatmap)
+library(ComplexHeatmap)
+library(RColorBrewer)
+library(patchwork)
+library(viridis)
+library(showtext)
+```
+
+# Plot settings
+```{r}
+showtext_auto()
+font_add_google("Inter", "inter")
+```
+
+# Set working directory
+```{r}
+setwd("/mnt/gs21/scratch/stric132/Otava_ASE/Brose_Atlantic_expression_atlas/")
+```
+
+# Files
+## Atlantic gene expression atlas (Excel)
+```{r}
+Atl_exp <- read_xlsx(path = "SuppTablesCoexpression_v3.xlsx",
+                     sheet = "S3",
+                     skip = 1,
+                     col_names = TRUE)
+```
+
+# View TOE1-like alleles
+```{r, eval=interactive()}
+# View TOE1-like alleles
+Atl_exp |>
+  filter(str_detect(TF, "AP2"), str_detect(Function, "EAT")) |>
+  View()
+# View TOE1-like alleles in Module 17 (only one gene (Soltu.DM.11G025890), but all four alleles . . . my TOE1 of interest!)
+Atl_exp |>
+  filter(str_detect(TF, "AP2"), str_detect(Function, "EAT"), Module == "17") |>
+  View()
+```
+
+# Gene expression heatmap for modules of interest (Modules 7, 12, and 17)
+## Prep expression data
+```{r}
+# Filter for Atlantic genes belonging to these three co-expression modules
+Atl_exp_moi <- Atl_exp |>
+  filter(Module %in% c(7, 12, 17))
+```
+
+### Calculate z-scores
+Create z-scores for each gene: z = (x - mean) / sd
+```{r}
+# First, pivot_longer() the expression table
+Atl_exp_moi_long <- Atl_exp_moi |>
+  pivot_longer(cols = `Leaf BTH Treatment`:`Leaf 6pm`,
+               names_to = "condition",
+               values_to = "logTPM")
+# Calculate means for each gene
+Atl_exp_moi_long_mean <- Atl_exp_moi_long |>
+  group_by(Gene_ID) |>
+  mutate(mean = mean(logTPM)) |>
+  ungroup()
+# Now calculate z-scores
+  # (i.e., how many standard deviations away from the mean expression the gene is expressed,
+  # and in what direction: + means higher than average, - means lower than average, 0 is average)
+Atl_exp_moi_long_mean_z <- Atl_exp_moi_long_mean |>
+  group_by(Gene_ID) |>
+  mutate(z.score = (logTPM - mean)/sd(logTPM)) |>
+  ungroup()
+```
+
+```{r}
+# Simplify & pivot_wider()
+Atl_exp_moi_z_wide <- Atl_exp_moi_long_mean_z |>
+  select(Gene_ID, `Name Short`, condition, z.score) |>
+  pivot_wider(names_from = condition,
+              values_from = z.score)
+```
+
+## Heatmaps w/ `pheatmap`
+```{r}
+# Convert tibble to matrix
+Atl_exp_moi_z_mat <- Atl_exp_moi_z_wide |>
+  select(-`Name Short`) |>
+  column_to_rownames("Gene_ID") |>
+  as.matrix()
+
+# Set some aesthetics for pheatmap to use (color and color scale legend range)
+cols <- colorRampPalette(rev(brewer.pal(11, "RdBu")))(100) # color palette
+breaks <- seq(-6, 6, length.out = 101) # range of color scale legend
+```
+
+### Normal clustering
+```{r}
+# Plot (pheatmap): normal clustering
+pheat_Atl_exp_moi_z_mat_nrml_clust <- ComplexHeatmap::pheatmap(Atl_exp_moi_z_mat,
+         cluster_cols = FALSE,
+         cluster_rows = TRUE,
+         show_rownames = FALSE,
+         color = cols,
+         breaks = breaks,
+         legend = TRUE,
+         legend_breaks = c(-4, -2, 0, 2, 4),
+         heatmap_legend_param = list(title = "Z-score"))
+pheat_Atl_exp_moi_z_mat_nrml_clust
+```
+
+### Order genes by mean z-score
+```{r}
+# Plot (pheatmap): order genes by mean Z-score
+gene_order <- order(rowMeans(Atl_exp_moi_z_mat), decreasing = TRUE)
+pheat_Atl_exp_moi_z_mat_meanZ_ord <- ComplexHeatmap::pheatmap(Atl_exp_moi_z_mat[gene_order, ],
+                   cluster_cols = FALSE,
+                   cluster_rows = FALSE,
+                   show_rownames = FALSE,
+                   color = cols,
+                   breaks = breaks,
+                   legend_breaks = c(-4, -2, 0, 2, 4),
+                   heatmap_legend_param = list(title = "Z-score"))
+pheat_Atl_exp_moi_z_mat_meanZ_ord
+```
+
+In tubers, highly expressed genes sit next to lowly expressed genes, making it look almost purple at times. Not very informative.
+
+## Heatmaps w/ `ggplot2`
+Use ggplot2 `geom_tile()` heatmaps for maximum customization
+- See: https://github.com/cxli233/SimpleTidy_GeneCoEx
+- See: https://github.com/cxli233/FriendsDontLetFriends/blob/main/Heatmap_tutorial.md
+
+### Prep data
+Input should be in long format for ggplot2.
+```{r}
+Atl_exp_moi_z_long <- Atl_exp_moi_z_wide |>
+  pivot_longer(cols = -c(Gene_ID, `Name Short`),
+               names_to = "Condition",
+               values_to = "Z")
+
+# Check/remove outliers
+quantile(Atl_exp_moi_z_long$Z, 0.95) # 1.88 . . . let's clip at 1.9
+Atl_exp_moi_z_long <- Atl_exp_moi_z_long %>% 
+  mutate(Z.clipped = case_when(
+    Z > 1.9 ~ 1.9,
+    Z < -1.9 ~ -1.9,
+    T ~ Z
+  ))
+```
+
+### Columns ordered manually
+```{r}
+# Reorder columns in specified order
+Atl_exp_moi_z_long_order_cols <- Atl_exp_moi_z_long |>
+  mutate(order_x = case_when(
+    str_detect(Condition, "Stolon Hooked") ~ 1,
+    str_detect(Condition, "Stolon Swollen") ~ 2,
+    str_detect(Condition, "Tuber Stage 1") ~ 3,
+    str_detect(Condition, "Tuber Stage 2") ~ 4,
+    str_detect(Condition, "Tuber Stage 3") ~ 5,
+    str_detect(Condition, "Tuber Stage 4") ~ 6,
+    str_detect(Condition, "Tuber Stage 5") ~ 7,
+    str_detect(Condition, "Sprout") ~ 8,
+    str_detect(Condition, "Stem") ~ 9,
+    str_detect(Condition, "Leaf 6am Start") ~ 10,
+    str_detect(Condition, "Leaf 10am") ~ 11,
+    str_detect(Condition, "Leaf 2pm") ~ 12,
+    str_detect(Condition, "Leaf 6pm") ~ 13,
+    str_detect(Condition, "Leaf 10pm") ~ 14,
+    str_detect(Condition, "Leaf 2am") ~ 15,
+    str_detect(Condition, "Leaf 6am End") ~ 16,
+    str_detect(Condition, "Leaf Cold Control") ~ 17,
+    str_detect(Condition, "Leaf Heat Control") ~ 18,
+    str_detect(Condition, "Leaf Salt Control") ~ 19,
+    str_detect(Condition, "Leaf BTH Control") ~ 20,
+    str_detect(Condition, "Leaf Methyljasmonate Control") ~ 21,
+    str_detect(Condition,"Leaf Cold Treatment") ~ 22,
+    str_detect(Condition,"Leaf Heat Treatment") ~ 23,
+    str_detect(Condition,"Leaf Salt Treatment") ~ 24,
+    str_detect(Condition,"Leaf BTH Treatment") ~ 25,
+    str_detect(Condition, "Leaf Methyljasmonate Treatment") ~ 26,
+    str_detect(Condition, "Leaf Drought Treatment") ~ 27,
+    str_detect(Condition, "Root") ~ 28,
+    str_detect(Condition, "Root Salt Treatment") ~ 29,
+    str_detect(Condition, "Root Drought Treatment") ~ 30,
+    str_detect(Condition, "Flower Open") ~ 31,
+    str_detect(Condition, "Flower Closed") ~ 32,
+    str_detect(Condition, "Fruit Immature") ~ 33,
+    str_detect(Condition, "Fruit Mature") ~ 34
+  )) |>
+  mutate(Condition = reorder(Condition, order_x))
+```
+
+```{r}
+# Plot heatmap
+ordered_manual_cols <- ggplot(Atl_exp_moi_z_long_order_cols, aes(x = Condition, y = Gene_ID)) +
+  geom_tile(aes(fill = Z.clipped)) +
+  scale_fill_gradientn(colors = rev(brewer.pal(11, "RdBu"))
+  ) +
+  labs(x = NULL,
+       y = "Gene",
+       fill = "z-score") +
+  theme_minimal() +
+  theme(axis.title.y = element_text(),
+        axis.ticks.y = element_blank(),
+        axis.text.y = element_blank(),
+        axis.text.x = element_text(angle = 270, hjust = 0, vjust = -0.05), # no need for this in final plot, as I will be putting in color strips
+        text = element_text(family = "inter"),
+        legend.position = "top",
+        panel.spacing = unit(0.5, "lines"))
+ordered_manual_cols
+```
+
+I will order the columns by my defined order, to which I will attach my color strips + legends. But can I also order by the expression of the genes themselves? Can I somehow do both???
+
+### Rows/columns reordered by peak expression
+Try reordering by peak expression, then plotting.
+```{r}
+# For each gene, get tissue/condition in which it is most highly expressed
+Atl_exp_moi_z_peak_exp <- Atl_exp_moi_z_long_order_cols |> 
+  group_by(Gene_ID) |>
+  slice_max(order_by = Z.clipped, n = 1, with_ties = F) |> 
+  rename(Peaks_At = Condition) |>
+  select(-c(Z, order_x))
+
+# Get a feel for the spread here
+num_peaks <- Atl_exp_moi_z_peak_exp %>% 
+  group_by(Peaks_At) |> 
+  count() |> 
+  arrange(-n)
+num_peaks
+
+# Reorder rows by columns
+Atl_exp_moi_z_peak_exp_reordered <- Atl_exp_moi_z_peak_exp %>% 
+  inner_join(num_peaks, by = "Peaks_At") %>% 
+  arrange(-n)
+Atl_exp_moi_z_peak_exp_reordered
+
+# Join this w/ full expression z-score dataset
+Atl_exp_moi_z_long_reordered <- Atl_exp_moi_z_long_order_cols %>% 
+  inner_join(num_peaks, by = c("Condition" = "Peaks_At")) %>% 
+  mutate(Condition = reorder(Condition, -n)) %>%  # this reorders the columns
+  select(-c(n, order_x)) %>% 
+  inner_join(Atl_exp_moi_z_peak_exp_reordered, by = "Gene_ID") %>% 
+  mutate(Peaks_At = reorder(Peaks_At, n)) %>% 
+  mutate(order_rows = as.numeric(Peaks_At)) %>% 
+  mutate(row = reorder(Gene_ID, order_rows)) # this reorders the rows by the "Peaks_At" column. 
+Atl_exp_moi_z_long_reordered
+```
+
+```{r}
+# Plot this new guy
+ordered_peak_exp <- ggplot(Atl_exp_moi_z_long_reordered, aes(x = Condition, y = row)) +
+  geom_tile(aes(fill = Z)) +
+  scale_fill_gradientn(colors = rev(brewer.pal(11, "RdBu"))) +
+  labs(x = NULL,
+       y = "Gene",
+       fill = "z-score") +
+  theme_minimal() +
+  theme(axis.title.y = element_text(),
+        axis.ticks.y = element_blank(),
+        axis.text.y = element_blank(),
+        axis.text.x = element_text(angle = 270, hjust = 0, vjust = -0.05), # no need for this in final plot, as I will be putting in color strips
+        text = element_text(family = "inter"),
+        legend.position = "top",
+        panel.spacing = unit(0.5, "lines"))
+ordered_peak_exp
+```
+
+### Columns ordered manually + rows ordered by peak expression
+From updates on 12.22.2025.
+
+Reorder rows based on manually reordered columns. Basically reorder the y-axis only, based on the x-axis order of the first graph
+
+In https://github.com/cxli233/Camptotheca_single_cell/blob/main/Scripts/TF_OE.Rmd, see lines 494-542 (ignoring lines 513-515), and see Figure 5cd of accompanying paper.
+```{r}
+# Create new order
+Atl_exp_moi_z_peak_exp_2 <- Atl_exp_moi_z_long_order_cols |>
+  group_by(Gene_ID) |>
+  slice_max(order_by = Z.clipped, n = 1, with_ties = F) |>
+  select(Gene_ID, Condition) |>
+  mutate(order_y = as.numeric(Condition)) |>
+  rename(Peaks_At = Condition)
+
+# Apply order
+ordered_peak_exp_2 <- Atl_exp_moi_z_long_order_cols |>
+  left_join(Atl_exp_moi_z_peak_exp_2, by = "Gene_ID") |>
+  mutate(Gene_ID = reorder(Gene_ID, -order_y))
+
+# Add Tissue column for facet_grid
+ordered_peak_exp_2 <- ordered_peak_exp_2 |>
+  mutate(Tissue = case_when(
+    str_detect(Condition, "Stolon") ~ "Stolon",
+    str_detect(Condition, "Tuber") ~ "Tuber",
+    str_detect(Condition, "Sprout") ~ "Sprout",
+    str_detect(Condition, "Stem") ~ "Stem",
+    str_detect(Condition, "am|pm") ~ "Leaf (Timecourse)",
+    str_detect(Condition, "Leaf") & str_detect(Condition, "Control") ~ "Leaf (Control)",
+    str_detect(Condition, "Leaf") & str_detect(Condition, "Treatment") ~ "Leaf (Stress Treatments)",
+    str_detect(Condition, "Root") ~ "Root",
+    str_detect(Condition, "Flower") ~ "Flower",
+    str_detect(Condition, "Fruit") ~ "Fruit"
+  )) |>
+  mutate(Tissue = factor(Tissue,
+                         levels = c("Stolon", "Tuber", "Sprout", "Stem",
+                                    "Leaf (Timecourse)", "Leaf (Control)", "Leaf (Stress Treatments)",
+                                    "Root", "Flower", "Fruit")))
+```
+
+```{r}
+# Plot . . . this works!
+ordered_peak_exp_2_heat <- ggplot(ordered_peak_exp_2, aes(x = Condition, y = Gene_ID)) +
+  geom_tile(aes(fill = Z.clipped)) +
+  facet_grid(.~ Tissue, scales = "free", space = "free") +
+  scale_fill_gradientn(colors = rev(brewer.pal(11, "RdBu"))) +
+  labs(x = NULL,
+       y = "Genes",
+       fill = "z-score") +
+  theme_minimal() +
+  theme(axis.title.y = element_text(),
+        axis.ticks.y = element_blank(),
+        axis.text.y = element_blank(),
+        axis.text.x = element_blank(),
+        strip.text.x = element_blank(),
+        strip.background = element_blank(),
+        text = element_text(family = "inter"),
+        legend.position = "top",
+        panel.spacing = unit(0.5, "lines"))
+ordered_peak_exp_2_heat
+```
+
+Save:
+```{r}
+ggsave(
+  filename = "/mnt/gs21/scratch/stric132/Otava_ASE/Brose_Atlantic_expression_atlas/AtlanticExp_Heatmaps_12.19.2025/ggplot_Module7-12-17_genes_order_peak_exp_manual_reorder_cols_12.22.2025.ggsave.png",
+  plot = ordered_peak_exp_2_heat,
+  width = 6,
+  height = 4,
+  units = "in",
+  dpi = 300,
+  device = "png",
+  type = "cairo"
+)
+```
+
+### Color strips for tissues
+Add on color strips for tissues (stolon, tuber, sprout, . . . fruit).
+```{r}
+heatmap_colorstrip1 <- expand.grid(
+  Condition = unique(ordered_peak_exp_2$Condition), 
+  stringsAsFactors = F
+) |>
+  mutate(Tissue = case_when(
+    str_detect(Condition, "Stolon") ~ "Stolon",
+    str_detect(Condition, "Tuber") ~ "Tuber",
+    str_detect(Condition, "Sprout") ~ "Sprout",
+    str_detect(Condition, "Stem") ~ "Stem",
+    str_detect(Condition, "am|pm") ~ "Leaf (Timecourse)",
+    str_detect(Condition, "Leaf") & str_detect(Condition, "Control") ~ "Leaf (Control)",
+    str_detect(Condition, "Leaf") & str_detect(Condition, "Treatment") ~ "Leaf (Stress Treatments)",
+    str_detect(Condition, "Root") ~ "Root",
+    str_detect(Condition, "Flower") ~ "Flower",
+    str_detect(Condition, "Fruit") ~ "Fruit"
+  )) |>
+  mutate(Tissue = factor(Tissue,
+                         levels = c("Stolon", "Tuber", "Sprout", "Stem",
+                                    "Leaf (Timecourse)", "Leaf (Control)", "Leaf (Stress Treatments)",
+                                    "Root", "Flower", "Fruit"))) |>
+  #ggplot(aes(x = Tissue, y = 1)) +
+  ggplot(aes(x = Condition, y = 1, fill = Tissue)) +
+  facet_grid(.~ Tissue, scales = "free", space = "free") +
+  geom_tile(aes(fill = Tissue)) +
+  scale_fill_manual(values = c(brewer.pal(10, "Set3")[2], # stolon
+                               brewer.pal(9, "Set1")[6], # tuber
+                               brewer.pal(11, "RdBu")[2], # sprout
+                               brewer.pal(12, "Set3")[1], # stem
+                               brewer.pal(9, "Greens")[9], # leaf timecourse
+                               brewer.pal(9, "Blues")[7], # leaf control
+                               brewer.pal(9, "Set1")[1], # leaf stress treatments
+                               brewer.pal(9, "Greys")[5], # root
+                               brewer.pal(9, "BuPu")[7], # flower
+                               brewer.pal(12, "Set3")[7])) + # fruit
+  guides(fill = guide_legend(nrow = 1)) +
+  theme_void() +
+  theme(
+    legend.position = "bottom",
+    strip.text = element_blank(),
+    text = element_text(size = 14, family = "inter"),
+    panel.spacing = unit(0.5, "lines"),
+    legend.key.height = unit(0.75, "lines")
+  )
+heatmap_colorstrip1
+```
+
+# Extract TOE1-like genes and plot heatmap
+This is to visualize the expression of TOE1-like genes in potato to illustrate that it is the only one has highest expression in stolons/tubers. This is in contrast to the potato TOE1 ortholog from Martin et al. 2009 (RAP1), which is very lowly expressed everywhere but leaves.
+
+## Prep expression data
+```{r}
+# Filter for all TOE/EAT-like potato genes annotated in Atlantic expression data
+toe_like <- Atl_exp |>
+  filter(str_detect(TF, "AP2"), str_detect(Function, "EAT"))
+```
+
+### Calculate z-scores
+Calculate z-scores for each gene: z = (x - mean) / sd
+```{r}
+# First, pivot_longer() the expression table
+toe_like_long <- toe_like |>
+  pivot_longer(cols = `Leaf BTH Treatment`:`Leaf 6pm`,
+               names_to = "condition",
+               values_to = "logTPM")
+# Calculate means for each gene
+toe_like_long_mean <- toe_like_long |>
+  group_by(Gene_ID) |>
+  mutate(mean = mean(logTPM)) |>
+  ungroup()
+# Now calculate z-scores
+# (i.e., how many standard deviations away from the mean expression the gene is expressed,
+# and in what direction: + means higher than average, - means lower than average, 0 is average)
+toe_like_long_mean_z <- toe_like_long_mean |>
+  group_by(Gene_ID) |>
+  mutate(z.score = (logTPM - mean)/sd(logTPM)) |>
+  ungroup()
+```
+
+```{r}
+# Simplify & pivot_wider()
+toe_like_z_wide <- toe_like_long_mean_z |>
+  select(Gene_ID, condition, z.score) |>
+  pivot_wider(names_from = condition,
+              values_from = z.score)
+```
+
+## Heatmap w/ `pheatmap`
+```{r}
+# Convert tibble to matrix
+toe_like_z_wide_mat <- toe_like_z_wide |>
+  column_to_rownames("Gene_ID") |>
+  as.matrix()
+
+# Provide aesthetics to pheatmap
+cols <- colorRampPalette(rev(brewer.pal(11, "RdBu")))(100)
+breaks <- seq(-5, 5, length.out = 101) # range of color scale legend
+```
+
+```{r}
+# Plot (pheatmap): normal/default clustering
+pheat_toe_like_z_wide_mat_nrml_clust <- ComplexHeatmap::pheatmap(toe_like_z_wide_mat,
+                   cluster_cols = FALSE,
+                   cluster_rows = TRUE,
+                   color = cols,
+                   breaks = breaks,
+                   legend = TRUE,
+                   legend_breaks = c(-4, -2, 0, 2, 4),
+                   heatmap_legend_param = list(title = "Z-score"))
+pheat_toe_like_z_wide_mat_nrml_clust
+```
+
+**NOTE:** DM_ID for my TOE1-like of interest (the only tuber-expressed one): Soltu.DM.11G025890
+
+## Heatmap w/ `ggplot2`
+From updates on 12.23.2025.
+
+Make new TOE-centric heatmap w/ ggplot2:
+
+- Clip outliers at 95th percentile, will center z-score at 0
+- First order by peak expression, then order columns manually
+- Include facet-grid to separate out tissues effectively
+- Make a colorstrip, and wrap onto heatmap
+
+Starting with:
+```{r}
+toe_like_z_wide
+```
+
+### Prep data
+```{r}
+# First, convert to long format
+toe_like_z_long <- toe_like_z_wide |>
+  pivot_longer(cols = -Gene_ID,
+               names_to = "Condition",
+               values_to = "Z")
+
+# Check/remove outliers
+quantile(toe_like_z_long$Z, 0.95) # 1.73 . . . let's clip at 1.75
+toe_like_z_long <- toe_like_z_long %>% 
+  mutate(Z.clipped = case_when(
+    Z > 1.75 ~ 1.75,
+    Z < -1.75 ~ -1.75,
+    T ~ Z
+  ))
+```
+
+### Order columns manually + rows by peak expression
+```{r}
+# Reorder columns in specified order
+toe_like_z_long_order_cols <- toe_like_z_long |>
+  mutate(order_x = case_when(
+    str_detect(Condition, "Stolon Hooked") ~ 1,
+    str_detect(Condition, "Stolon Swollen") ~ 2,
+    str_detect(Condition, "Tuber Stage 1") ~ 3,
+    str_detect(Condition, "Tuber Stage 2") ~ 4,
+    str_detect(Condition, "Tuber Stage 3") ~ 5,
+    str_detect(Condition, "Tuber Stage 4") ~ 6,
+    str_detect(Condition, "Tuber Stage 5") ~ 7,
+    str_detect(Condition, "Sprout") ~ 8,
+    str_detect(Condition, "Stem") ~ 9,
+    str_detect(Condition, "Leaf 6am Start") ~ 10,
+    str_detect(Condition, "Leaf 10am") ~ 11,
+    str_detect(Condition, "Leaf 2pm") ~ 12,
+    str_detect(Condition, "Leaf 6pm") ~ 13,
+    str_detect(Condition, "Leaf 10pm") ~ 14,
+    str_detect(Condition, "Leaf 2am") ~ 15,
+    str_detect(Condition, "Leaf 6am End") ~ 16,
+    str_detect(Condition, "Leaf Cold Control") ~ 17,
+    str_detect(Condition, "Leaf Heat Control") ~ 18,
+    str_detect(Condition, "Leaf Salt Control") ~ 19,
+    str_detect(Condition, "Leaf BTH Control") ~ 20,
+    str_detect(Condition, "Leaf Methyljasmonate Control") ~ 21,
+    str_detect(Condition,"Leaf Cold Treatment") ~ 22,
+    str_detect(Condition,"Leaf Heat Treatment") ~ 23,
+    str_detect(Condition,"Leaf Salt Treatment") ~ 24,
+    str_detect(Condition,"Leaf BTH Treatment") ~ 25,
+    str_detect(Condition, "Leaf Methyljasmonate Treatment") ~ 26,
+    str_detect(Condition, "Leaf Drought Treatment") ~ 27,
+    str_detect(Condition, "Root") ~ 28,
+    str_detect(Condition, "Root Salt Treatment") ~ 29,
+    str_detect(Condition, "Root Drought Treatment") ~ 30,
+    str_detect(Condition, "Flower Open") ~ 31,
+    str_detect(Condition, "Flower Closed") ~ 32,
+    str_detect(Condition, "Fruit Immature") ~ 33,
+    str_detect(Condition, "Fruit Mature") ~ 34
+  )) |>
+  mutate(Condition = reorder(Condition, order_x))
+```
+
+```{r}
+# Peak expression order
+toe_like_z_peak_exp <- toe_like_z_long_order_cols |>
+  group_by(Gene_ID) |>
+  slice_max(order_by = Z.clipped, n = 1, with_ties = F) |>
+  select(Gene_ID, Condition) |>
+  mutate(order_y = as.numeric(Condition)) |>
+  rename(Peaks_At = Condition)
+
+# Apply order
+toe_ordered_peak_exp <- toe_like_z_long_order_cols |>
+  left_join(toe_like_z_peak_exp, by = "Gene_ID") |>
+  mutate(Gene_ID = reorder(Gene_ID, -order_y))
+
+# Add Tissue column for facet_grid
+toe_ordered_peak_exp <- toe_ordered_peak_exp |>
+  mutate(Tissue = case_when(
+    str_detect(Condition, "Stolon") ~ "Stolon",
+    str_detect(Condition, "Tuber") ~ "Tuber",
+    str_detect(Condition, "Sprout") ~ "Sprout",
+    str_detect(Condition, "Stem") ~ "Stem",
+    str_detect(Condition, "am|pm") ~ "Leaf (Timecourse)",
+    str_detect(Condition, "Leaf") & str_detect(Condition, "Control") ~ "Leaf (Control)",
+    str_detect(Condition, "Leaf") & str_detect(Condition, "Treatment") ~ "Leaf (Stress Treatments)",
+    str_detect(Condition, "Root") ~ "Root",
+    str_detect(Condition, "Flower") ~ "Flower",
+    str_detect(Condition, "Fruit") ~ "Fruit"
+  )) |>
+  mutate(Tissue = factor(Tissue,
+                         levels = c("Stolon", "Tuber", "Sprout", "Stem",
+                                    "Leaf (Timecourse)", "Leaf (Control)", "Leaf (Stress Treatments)",
+                                    "Root", "Flower", "Fruit")))
+```
+
+### Plot
+```{r}
+# Plot . . . this works!
+toe_ordered_peak_exp_heat <- ggplot(toe_ordered_peak_exp, aes(x = Condition, y = Gene_ID)) +
+  geom_tile(aes(fill = Z.clipped)) +
+  facet_grid(.~ Tissue, scales = "free", space = "free") +
+  scale_fill_gradientn(colors = rev(brewer.pal(11, "RdBu"))) +
+  labs(x = NULL,
+       y = "Genes",
+       fill = "z-score") +
+  theme_minimal() +
+  theme(axis.title.y = element_text(),
+        axis.ticks.y = element_blank(),
+        #axis.text.y = element_blank(),
+        axis.text.x = element_blank(),
+        strip.text.x = element_blank(),
+        strip.background = element_blank(),
+        text = element_text(family = "inter"),
+        legend.position = "top",
+        panel.spacing = unit(0.5, "lines"))
+toe_ordered_peak_exp_heat
+```
+
+Save as RDS --> local machine for `patchwork` & visualization:
+```{r}
+setwd("/mnt/gs21/scratch/stric132/Otava_ASE/Brose_Atlantic_expression_atlas/AtlanticExp_Heatmaps_12.19.2025/")
+saveRDS(toe_ordered_peak_exp_heat, file = "toe_ordered_peak_exp_heat.12.23.2025.rds")
+### UPDATE ON 01.16.2026: Also save TSV of input data for heatmap. I will try to use this alongside my TOE-like gene family tree to make a more complex map.
+write_tsv(toe_ordered_peak_exp,
+          file = "toe_ordered_peak_exp.01.16.2026.tsv",
+          col_names = TRUE)
+```
+
+### Color strips for tissues
+Add on color strips for tissues (stolon, tuber, sprout, . . . fruit).
+```{r}
+heatmap_colorstrip1 <- expand.grid(
+  Condition = unique(toe_ordered_peak_exp$Condition), 
+  stringsAsFactors = F
+) |>
+  mutate(Tissue = case_when(
+    str_detect(Condition, "Stolon") ~ "Stolon",
+    str_detect(Condition, "Tuber") ~ "Tuber",
+    str_detect(Condition, "Sprout") ~ "Sprout",
+    str_detect(Condition, "Stem") ~ "Stem",
+    str_detect(Condition, "am|pm") ~ "Leaf (Timecourse)",
+    str_detect(Condition, "Leaf") & str_detect(Condition, "Control") ~ "Leaf (Control)",
+    str_detect(Condition, "Leaf") & str_detect(Condition, "Treatment") ~ "Leaf (Stress Treatments)",
+    str_detect(Condition, "Root") ~ "Root",
+    str_detect(Condition, "Flower") ~ "Flower",
+    str_detect(Condition, "Fruit") ~ "Fruit"
+  )) |>
+  mutate(Tissue = factor(Tissue,
+                         levels = c("Stolon", "Tuber", "Sprout", "Stem",
+                                    "Leaf (Timecourse)", "Leaf (Control)", "Leaf (Stress Treatments)",
+                                    "Root", "Flower", "Fruit"))) |>
+  #ggplot(aes(x = Tissue, y = 1)) +
+  ggplot(aes(x = Condition, y = 1, fill = Tissue)) +
+  facet_grid(.~ Tissue, scales = "free", space = "free") +
+  geom_tile(aes(fill = Tissue)) +
+  scale_fill_manual(values = c(brewer.pal(10, "Set3")[2], # stolon
+                               brewer.pal(9, "Set1")[6], # tuber
+                               brewer.pal(11, "RdBu")[2], # sprout
+                               brewer.pal(12, "Set3")[1], # stem
+                               brewer.pal(9, "Greens")[9], # leaf timecourse
+                               brewer.pal(9, "Blues")[7], # leaf control
+                               brewer.pal(9, "Set1")[1], # leaf stress treatments
+                               brewer.pal(9, "Greys")[5], # root
+                               brewer.pal(9, "BuPu")[7], # flower
+                               brewer.pal(12, "Set3")[7])) + # fruit
+  guides(fill = guide_legend(nrow = 1)) +
+  theme_void() +
+  theme(
+    legend.position = "bottom",
+    strip.text = element_blank(),
+    text = element_text(size = 14, family = "inter"),
+    panel.spacing = unit(0.5, "lines"),
+    legend.key.height = unit(0.75, "lines")
+  )
+heatmap_colorstrip1
+```

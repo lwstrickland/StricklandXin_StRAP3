@@ -1,0 +1,23 @@
+#!/bin/bash --login
+
+#SBATCH --partition=batch
+#SBATCH --time=12:00:00
+#SBATCH --nodes=1
+#SBATCH --ntasks-per-node=1
+#SBATCH --cpus-per-task=16
+#SBATCH --mem=50G
+#SBATCH --mail-user=stric132@msu.edu
+#SBATCH --mail-type=ALL
+#SBATCH --output=/mnt/home/stric132/JiangLab/StRAP3/scripts/bash/SLURMs/%x-%j.SLURMout
+
+module load FastQC/0.12.1-Java-11 # v0.12.1
+cd /mnt/gs21/scratch/stric132/SEQUENCINGDATA/StRAP1_StRAP3-KOs_Jan/11.23.2026/reads/
+
+mkdir fastqc_11.23.2026/
+
+# Run FastQC on paired-end RNA-seq reads
+for read1 in *R1_001.fastq.gz; do
+  echo "$read1 and ${read1/R1/R2}"
+  fastqc $read1 ${read1/R1/R2} -t 16 -o fastqc_11.23.2026/
+done
+

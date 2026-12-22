@@ -1,0 +1,23 @@
+#!/bin/bash --login
+
+#SBATCH --partition=batch
+#SBATCH --time=12:00:00
+#SBATCH --nodes=1
+#SBATCH --ntasks-per-node=1
+#SBATCH --cpus-per-task=16
+#SBATCH --mem=50G
+#SBATCH --mail-user=stric132@msu.edu
+#SBATCH --mail-type=ALL
+#SBATCH --output=/mnt/home/stric132/JiangLab/StRAP3/scripts/bash/SLURMs/%x-%j.SLURMout
+
+cd /mnt/gs21/scratch/stric132/Otava_ASE/Brose_Atlantic_expression_atlas/TOE_Analysis_01.06.2026/TOE_Potato_Tree_IQTREE2_01.23.2026/
+
+# Alignment of 21 TOE and TOE-like protein seqs actually performed using MAFFT web tool (v7.511) . . . easier to visualize results. Command was (L-INS-i):
+mafft --reorder --maxiterate 2 --retree 1 --localpair TOE-like_prots_Atl_with_outgroups.01.23.2026.fa > MAFFT_TOE-like_prots_Atl_with_outgroups.01.23.2026.fa
+# To visualize MAFFT alignment, take FASTA alignment file (output by MAFFT) and upload it to MAFFT MSA Viewer web tool (https://mafft.cbrc.jp/msaviewer/)
+
+# Construct tree using IQ-TREE, using untrimmed MAFFT alignment as input
+module load IQ-TREE/2.2.2.7-gompi-2023a #v2.2.2.7
+iqtree2 -s MAFFT_TOE-like_prots_Atl_with_outgroups.01.23.2026.fa -m MFP -B 1000 --prefix IQTREE2_MFP_B1000_MAFFT_TOE-like_prots_untrim -T AUTO
+# Maximum likelihood tree (import into R for visualization w/ ggtree):
+  # IQTREE2_MFP_B1000_MAFFT_TOE-like_prots_untrim_01.23.2026/IQTREE2_MFP_B1000_MAFFT_TOE-like_prots_untrim.treefile

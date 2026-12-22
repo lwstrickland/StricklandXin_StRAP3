@@ -1,0 +1,54 @@
+#!/bin/bash --login
+
+#SBATCH --job-name=IPRScan_Janv1.1_array
+#SBATCH --partition=batch
+#SBATCH --time=24:00:00
+#SBATCH --nodes=1
+#SBATCH --ntasks-per-node=1
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=32G
+#SBATCH --array=1-10
+#SBATCH --mail-user=stric132@msu.edu
+#SBATCH --mail-type=ALL
+#SBATCH --output=/mnt/home/stric132/JiangLab/StRAP3/scripts/bash/SLURMs/%x-%A_%a.SLURMout
+
+# Split-FASTA array version of the InterProScan run.
+# Each array task pulls every 10th protein (round-robin, so chunks get a similar
+# mix of long and short proteins) and runs InterProScan on that chunk only.
+# Submit together with the merge job:
+#   jid=$(sbatch --parsable IPRScan_Janv1.1_HCReprProts_array_12.01.2026.sb)
+#   sbatch --dependency=afterok:$jid IPRScan_Janv1.1_HCReprProts_merge_12.01.2026.sb
+
+module purge
+module load InterProScan/5.72-103.0-foss-2023b # v5.72-103.0
+set -euo pipefail
+
+N_CHUNKS=10   # must match the --array range above
+ANNOT_DIR=/mnt/gs21/scratch/stric132/genomes/potato/Janv1.1/annotation/hc_repr_models
+INPUT=$ANNOT_DIR/jan_v1.1.hc_gene_models.repr.pep.fa
+# Separate working dir so nothing touches the files the original job is using
+WORK_DIR=$ANNOT_DIR/IPRScan_array_12.01.2026
+
+i=$SLURM_ARRAY_TASK_ID
+CHUNK=$(printf "chunk_%02d" "$i")
+
+mkdir -p "$WORK_DIR"/chunks "$WORK_DIR"/out "$WORK_DIR"/temp/"$CHUNK"
+cd "$WORK_DIR"
+
+# Extract this task's proteins and remove ALL '*' (trailing and any internal stops)
+awk -v n="$N_CHUNKS" -v k="$((i - 1))" '
+    /^>/ { keep = ((c++ % n) == k) }
+    keep { if (!/^>/) gsub(/\*/, ""); print }
+' "$INPUT" > chunks/"$CHUNK".fa
+
+echo "$CHUNK: $(grep -c '^>' chunks/"$CHUNK".fa) proteins, ${SLURM_CPUS_PER_TASK} CPUs"
+
+# -cpu matches the SLURM allocation; -T gives each task its own temp dir;
+# -b writes out/chunk_XX.tsv / .xml / .gff3
+interproscan.sh -i chunks/"$CHUNK".fa \
+    -goterms -f TSV,XML,GFF3 \
+    -cpu "$SLURM_CPUS_PER_TASK" \
+    -T temp/"$CHUNK" \
+    -b out/"$CHUNK"
+
+echo "$CHUNK finished: $(date)"

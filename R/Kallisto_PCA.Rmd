@@ -1,0 +1,169 @@
+---
+title: "PCA of kallisto-quantified RNA-seq samples (11.27.2026)"
+author: "Luke W. Strickland"
+date: "2026-11-27"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+Principal component analysis of RNA-seq samples (StRAP1/StRAP3 KOs + WT) quantified with kallisto (v0.50.0; `--rf-stranded --plaintext`) on 11.23.2026.
+
+DATE: 11.29.2026
+Today, I am adding in the quantifications done on 11.29.2026 with the second batch of RNA-seq data, which completes at least three biologcial replicates per tissue per genotype.
+
+# Packages
+```{r}
+library(tidyverse) # v2.0.0
+
+# Plot settings
+# NOTE (12.18.2026): removed `showtext` (+ Fira sans). It draws all text as shapes, which makes the text in saved plots uneditable in Adobe Illustrator. Do not load it in this script (or in the same R session).
+theme_set(theme_minimal(base_family = "Helvetica",
+                        base_size = 15))
+```
+
+# Files
+One subdirectory per sample (`<sample>.out`), each containing `abundance.tsv`. Sample names come from the subdirectory names.
+```{r}
+kallisto_dir1 <- "/mnt/research/jjiang_plb/stric132/StRAP3/RNA-seq/KallistoQuant/11.23.2026/"
+kallisto_dir2 <- "/mnt/research/jjiang_plb/stric132/StRAP3/RNA-seq/KallistoQuant/11.29.2026/"
+
+# Load in kallisto output: new col 'sample' = the subdirectory name from which the abundance.tsv was pulled
+# abundance1: Quantified on 11.23.2026
+abundance1 <- list.files(kallisto_dir1, pattern = "^abundance\\.tsv$",
+                        recursive = TRUE, full.names = TRUE) |>
+  read_tsv(id = "file", show_col_types = FALSE) |>
+  mutate(sample = basename(dirname(file)) |> str_remove("\\.out$")) |>
+  select(sample, target_id, est_counts, tpm)
+
+# abundance2: Quantified on 11.29.2026
+abundance2 <- list.files(kallisto_dir2, pattern = "^abundance\\.tsv$",
+                        recursive = TRUE, full.names = TRUE) |>
+  read_tsv(id = "file", show_col_types = FALSE) |>
+  mutate(sample = basename(dirname(file)) |> str_remove("\\.out$")) |>
+  select(sample, target_id, est_counts, tpm)
+
+abundance <- bind_rows(abundance1, abundance2)
+
+# Any NAs?
+anyNA(abundance) # nope, good to go!
+```
+
+# PCA
+## Build log2(TPM + 1) matrix (samples as rows, transcripts as columns)
+PCA will be built on log2(TPM + 1), as log2(0) (for unexpressed genes) is undefined.
+```{r}
+tpm_mat <- abundance |>
+  select(sample, target_id, tpm) |> # select all but est_counts col
+  pivot_wider(names_from = target_id, values_from = tpm) |> # new cols are genes (Janv1.1: 35,985)
+  column_to_rownames("sample") |> # each sample is a rowname
+  as.matrix() # convert to matrix
+
+log_tpm <- log2(tpm_mat + 1) # add 1 to each TPM val in matrix & take log2(TPM + 1)
+```
+
+## Run PCA
+```{r}
+# Run the PCA
+pca <- prcomp(log_tpm, center = TRUE, scale. = FALSE)
+
+# Get variance explained as percentages
+pct_var <- round(100 * pca$sdev^2 / sum(pca$sdev^2), 1)
+
+# Format sample names: <tissue>_<genotype>_<replicate>
+pca_df <- as_tibble(pca$x, rownames = "sample") |>
+  separate_wider_delim(sample, delim = "_", names = c("tissue", "genotype"),
+                       too_many = "drop", cols_remove = FALSE)
+```
+
+## Plot PC1 vs PC2
+```{r}
+pca_p <- ggplot(pca_df, aes(PC1, PC2, color = tissue, shape = genotype)) +
+  geom_point(size = 3) +
+  labs(x = paste0("PC1 (", pct_var[1], "%)"),
+       y = paste0("PC2 (", pct_var[2], "%)"))
+pca_p
+```
+PC1 is whether the sample is leaf or not leaf. PC2 is whether sample is tuber or stolon.
+
+## Save PCA plots
+### 11.27.2026
+```{r}
+# PDF
+ggsave(plot = pca_p,
+       filename = "/mnt/research/jjiang_plb/stric132/StRAP3/RNA-seq/PCA/11.27.2026/PCA_11.27.2026.pdf",
+       device = "pdf")
+
+# SVG
+ggsave(plot = pca_p,
+       filename = "/mnt/research/jjiang_plb/stric132/StRAP3/RNA-seq/PCA/11.27.2026/PCA_11.27.2026.svg",
+       device = "svg")
+```
+
+### 11.29.2026
+```{r}
+# PDF
+ggsave(plot = pca_p,
+       filename = "/mnt/research/jjiang_plb/stric132/StRAP3/RNA-seq/PCA/11.29.2026/PCA_11.29.2026.pdf",
+       device = "pdf")
+
+# SVG
+ggsave(plot = pca_p,
+       filename = "/mnt/research/jjiang_plb/stric132/StRAP3/RNA-seq/PCA/11.29.2026/PCA_11.29.2026.svg",
+       device = "svg")
+```
+
+# PCA: RAP3 + WT stolon/tuber samples only
+Exclude all leaf samples (RAP1 + WT leaf), keeping only stolon (S) and tuber (T) samples from RAP3 KOs and WT.
+
+## Subset log2(TPM + 1) matrix
+```{r}
+# Keep rows (samples) whose names start with S_ or T_, followed by WT or RAP3
+log_tpm_st <- log_tpm[str_detect(rownames(log_tpm), "^[ST]_(WT|RAP3)"), ]
+
+rownames(log_tpm_st) # check which samples were kept
+```
+
+## Run PCA
+```{r}
+# Run the PCA on the stolon/tuber subset
+pca_st <- prcomp(log_tpm_st, center = TRUE, scale. = FALSE)
+
+# Get variance explained as percentages
+pct_var_st <- round(100 * pca_st$sdev^2 / sum(pca_st$sdev^2), 1)
+
+# Format sample names: <tissue>_<genotype>_<replicate>
+pca_st_df <- as_tibble(pca_st$x, rownames = "sample") |>
+  separate_wider_delim(sample, delim = "_", names = c("tissue", "genotype"),
+                       too_many = "drop", cols_remove = FALSE)
+```
+
+## Plot PC1 vs PC2
+```{r}
+pca_st_p <- ggplot(pca_st_df, aes(PC1, PC2, color = tissue, shape = genotype)) +
+  geom_point(size = 3) +
+  labs(x = paste0("PC1 (", pct_var_st[1], "%)"),
+       y = paste0("PC2 (", pct_var_st[2], "%)"))
+pca_st_p
+```
+
+## Save PCA plots
+### 12.18.2026
+Text in these files is editable in Adobe Illustrator (no `showtext`; see Packages block).
+```{r}
+out_dir_st <- "/mnt/research/jjiang_plb/stric132/StRAP3/RNA-seq/PCA/12.18.2026/"
+dir.create(out_dir_st, showWarnings = FALSE, recursive = TRUE) # make output directory if it doesn't exist yet
+
+# PDF
+ggsave(plot = pca_st_p,
+       filename = file.path(out_dir_st, "PCA_RAP3xWT_StolonTuber_12.18.2026.pdf"),
+       device = "pdf", width = 7, height = 5)
+
+# SVG
+ggsave(plot = pca_st_p,
+       filename = file.path(out_dir_st, "PCA_RAP3xWT_StolonTuber_12.18.2026.svg"),
+       device = "svg", width = 7, height = 5)
+```
+

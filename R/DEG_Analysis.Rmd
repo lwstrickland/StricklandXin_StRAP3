@@ -1,0 +1,570 @@
+---
+title: "StRAP1-/StRAP3-KOs: Determine DEGs"
+author: "Luke W. Strickland"
+date: "2026-11-30"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+Using kallisto-quantified RNA-seq data, determine differentially expressed genes (DEGs) between:
+1. StRAP1-KO vs. WT leaves (one genotype)
+2. StRAP3-KO vs. WT stolons (two genotypes)
+3. StRAP3-KO vs. WT tubers (two genotypes)
+
+# Packages
+```{r}
+library(tidyverse) # v2.0.0
+library(DESeq2) # 
+
+# Plot settings
+library(showtext)
+font_add_google("Fira sans", family = "Fira sans")
+showtext_auto()
+theme_set(theme_minimal(base_family = "Fira sans",
+                        base_size = 15))
+```
+
+# Functions
+```{r}
+# Prep DESeq2 results for Volcano plot + make plot
+prep_and_plot <- function(DESeq_res, mut_genotype) {
+  # Prep
+  df <- results(DESeq_res, contrast = c("genotype", mut_genotype, "WT")) |>
+  as.data.frame() |>
+  rownames_to_column(var = "gene_ID") |>
+  filter(!is.na(padj)) |> # filter out genes w/ adjusted p-value of NA
+  mutate(status = case_when( # categorize genes as upregulated, downregulated, or not significant (NS) relative to WT
+    padj < 0.05 & log2FoldChange >= 1 ~ "Up",
+    padj < 0.05 & log2FoldChange <= -1 ~ "Down",
+    T ~ "NS",
+  ),
+  status = factor(status, levels = c("Up", "Down", "NS"))) |> # order
+  mutate(neglog10padj = -log10(padj)) # make -log10(padj) column
+  
+  # Plot
+  volcano <- ggplot(df, aes(x = log2FoldChange, y = neglog10padj, color = status)) +
+  geom_point(alpha = 0.7, size = 1.5) +
+  scale_color_manual(
+    values = c("Up" = "#E34234", "Down" = "#0072B2", "NS" = "lightgrey")
+  ) +
+  geom_vline(xintercept = c(-1, 1), linetype = "dashed") +
+  geom_hline(yintercept = -log10(0.05), linetype = "dashed") +
+  labs(x = "log2FC Expression",
+       y = "-log10(padj)")
+
+  volcano
+}
+```
+
+
+# Files
+One subdirectory per sample (`<sample>.out`), each containing `abundance.tsv`. Sample names come from the subdirectory names.
+```{r}
+kallisto_dir1 <- "/mnt/research/jjiang_plb/stric132/StRAP3/RNA-seq/KallistoQuant/11.23.2026/"
+kallisto_dir2 <- "/mnt/research/jjiang_plb/stric132/StRAP3/RNA-seq/KallistoQuant/11.29.2026/"
+
+# Load in kallisto output: new col 'sample' = the subdirectory name from which the abundance.tsv was pulled
+# abundance1: Quantified on 11.23.2026
+abundance1 <- list.files(kallisto_dir1, pattern = "^abundance\\.tsv$",
+                        recursive = TRUE, full.names = TRUE) |>
+  read_tsv(id = "file", show_col_types = FALSE) |>
+  mutate(sample = basename(dirname(file)) |> str_remove("\\.out$")) |>
+  select(sample, target_id, est_counts, tpm)
+
+# abundance2: Quantified on 11.29.2026
+abundance2 <- list.files(kallisto_dir2, pattern = "^abundance\\.tsv$",
+                        recursive = TRUE, full.names = TRUE) |>
+  read_tsv(id = "file", show_col_types = FALSE) |>
+  mutate(sample = basename(dirname(file)) |> str_remove("\\.out$")) |>
+  select(sample, target_id, est_counts, tpm)
+
+abundance <- bind_rows(abundance1, abundance2)
+
+# Any NAs?
+anyNA(abundance) # nope, good to go!
+```
+
+# RAP3 genotypes: Correlation analysis
+How similar is overall gene expression between the two RAP3-KO lines (RAP3-2 vs. RAP3-8)?
+1. Transform TPM to log2(TPM + 1)
+2. Average log2(TPM + 1) across biological replicates --> yields one value per gene per line per tissue
+3. Drop genes that are not expressed in either line
+4. Calculate both Pearson and Spearman correlations
+
+## log2(TPM + 1) transform + pull out RAP3-2 / RAP3-8 stolon & tuber samples
+```{r}
+rap3_expr <- abundance |>
+  # log2-transform TPM (+ 1 so genes with TPM = 0 become 0 instead of -Inf)
+  mutate(log2_tpm = log2(tpm + 1)) |>
+  # Tissue from the first letter of the sample name (only stolon & tuber needed here)
+  mutate(tissue = case_when(
+    str_detect(sample, "^S") ~ "Stolon",
+    str_detect(sample, "^T") ~ "Tuber"
+  )) |>
+  # Which RAP3-KO line each sample belongs to
+  mutate(line = case_when(
+    str_detect(sample, "RAP3-2") ~ "RAP3_2",
+    str_detect(sample, "RAP3-8") ~ "RAP3_8"
+  )) |>
+  # Keep only RAP3-2 / RAP3-8 stolon & tuber samples (everything else is NA in tissue or line)
+  filter(!is.na(tissue), !is.na(line))
+
+# Double-check that the right samples were picked up (should be all reps of each line, per tissue)
+rap3_expr |>
+  distinct(sample, tissue, line) |>
+  arrange(tissue, line, sample)
+```
+
+## Average log2(TPM + 1) across biological replicates
+```{r}
+rap3_means <- rap3_expr |>
+  # One mean value per gene, per line, per tissue
+  group_by(tissue, line, target_id) |>
+  summarise(mean_log2_tpm = mean(log2_tpm), .groups = "drop") |>
+  # Put the two lines side by side (one column each) so they can be correlated
+  pivot_wider(names_from = line, values_from = mean_log2_tpm)
+
+rap3_means
+```
+
+## Drop genes not expressed in either line
+Keep a gene (within each tissue) if its mean log2(TPM + 1) is >= 1 in at least one of the two lines:
+```{r}
+rap3_means_expr <- rap3_means |>
+  filter(RAP3_2 >= 1 | RAP3_8 >= 1)
+
+# How many genes are left per tissue?
+table(rap3_means_expr$tissue)
+```
+
+## Pearson & Spearman correlations (RAP3-2 vs. RAP3-8, per tissue)
+```{r}
+rap3_cor <- rap3_means_expr |>
+  group_by(tissue) |>
+  summarise(
+    n_genes  = n(), # number of genes going into each correlation
+    pearson  = cor(RAP3_2, RAP3_8, method = "pearson"),
+    spearman = cor(RAP3_2, RAP3_8, method = "spearman")
+  )
+
+rap3_cor
+```
+
+## Scatter plot: RAP3-2 vs. RAP3-8 (one point per gene)
+```{r}
+rap3_cor_plot <- ggplot(rap3_means_expr, aes(x = RAP3_2, y = RAP3_8)) +
+  geom_point(alpha = 0.2, size = 0.8) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "#E34234") + # 1:1 line
+  facet_wrap(~ tissue) +
+  labs(x = "RAP3-2 mean log2(TPM + 1)",
+       y = "RAP3-8 mean log2(TPM + 1)")
+
+rap3_cor_plot
+```
+
+# DEseq
+## countData
+```{r}
+count_table <- abundance |>
+  mutate(count = as.integer(round(est_counts))) |>
+  select(target_id, count, sample) |>
+  pivot_wider(names_from = sample, values_from = count) |>
+  as.data.frame()
+
+row.names(count_table) <- count_table$target_id
+count_table
+```
+
+## colData
+```{r}
+meta <- abundance |>
+  distinct(sample) |>
+  # Add tissue column
+  mutate(tissue = case_when(
+    str_detect(sample, "^L") ~ "Leaf",
+    str_detect(sample, "^S") ~ "Stolon",
+    str_detect(sample, "^T") ~ "Tuber"
+  )) |>
+  # Add genotype column (just mutant vs. WT)
+  mutate(genotype = case_when(
+    str_detect(sample, "RAP1") ~ "RAP1_KO",
+    str_detect(sample, "RAP3") ~ "RAP3_KO",
+    T ~ "WT"
+  )) |>
+  # Add batch column
+  mutate(batch = case_when(
+    sample %in% abundance1$sample ~ "A", # first RNA-seq batch
+    T ~ "B" # second RNA-seq batch
+  )) |>
+  # Set WT as the reference level
+  mutate(genotype = factor(genotype,
+                           levels = c("WT", "RAP1_KO", "RAP3_KO"))) |>
+  as.data.frame()
+
+row.names(meta) <- meta$sample
+
+meta
+```
+
+## Construct DESeqDataSet objects (one per tissue)
+Each tissue gets its own dataset, so genotypes are only ever compared within a tissue and dispersions are estimated separately per tissue.
+```{r}
+tissues <- c("Leaf", "Stolon", "Tuber")
+
+dds_list <- map(set_names(tissues), \(t) {
+  # Subset to this tissue; drop genotype levels with no samples here (WT stays the reference)
+  meta_t <- meta[meta$tissue == t, ] |> droplevels()
+
+  # Only adjust for batch if this tissue spans more than one batch (variable of interest last)
+  des <- if (n_distinct(meta_t$batch) > 1) ~ batch + genotype else ~ genotype
+
+  DESeqDataSetFromMatrix(
+    countData = count_table[, rownames(meta_t)], # select columns by sample name to match colData order
+    colData = meta_t[, -1],
+    design = des, tidy = F
+  )
+})
+
+dds_list
+```
+
+## Run DEseq
+### RAP1-KO (genotype 10 only) Leaf
+```{r}
+dds_leaf <- DESeq(dds_list$Leaf)
+```
+
+### RAP3-KO (genotypes 2 & 8) Stolon
+```{r}
+dds_stolon <- DESeq(dds_list$Stolon)
+```
+
+### RAP3-KO (genotypes 2 & 8) Tuber
+```{r}
+dds_tuber <- DESeq(dds_list$Tuber)
+```
+
+
+# DEG investigation
+## RAP1-KO (genotype 10 only) Leaf
+```{r}
+RAP1_ko_leaf_results <- results(dds_leaf, contrast = c("genotype", "RAP1_KO", "WT")) |>
+  as.data.frame() |>
+  filter(padj < 0.05) |>
+  filter(abs(log2FoldChange) >= 1) |>
+  arrange(-log2FoldChange) |>
+  rownames_to_column(var = "gene_ID")
+
+RAP1_ko_leaf_results
+```
+
+## RAP3-KO (genotype 2 & 8) Stolon
+```{r}
+RAP3_ko_stolon_results <- results(dds_stolon, contrast = c("genotype", "RAP3_KO", "WT")) |>
+  as.data.frame() |>
+  filter(padj < 0.05) |>
+  filter(abs(log2FoldChange) >= 1) |>
+  arrange(-log2FoldChange) |>
+  rownames_to_column(var = "gene_ID")
+
+RAP3_ko_stolon_results
+```
+
+## RAP3-KO (genotype 2 & 8) Tuber
+```{r}
+RAP3_ko_tuber_results <- results(dds_tuber, contrast = c("genotype", "RAP3_KO", "WT")) |>
+  as.data.frame() |>
+  filter(padj < 0.05) |>
+  filter(abs(log2FoldChange) >= 1) |>
+  arrange(-log2FoldChange) |>
+  rownames_to_column(var = "gene_ID")
+
+RAP3_ko_tuber_results
+```
+
+# NOTE: Obtain full lists of "eligible" genes per DEG analysis.
+This will be used when building the eligible gene universe for downstream GO term enrichment on these DEGs. Do this simply by taking the raw `DESeq2::results()` and just subsetting for genes that have a non-NA `padj`.
+
+## RAP1-KO Leaf
+25,856 genes.
+```{r}
+RAP1_ko_leaf_elig_genes <- results(dds_leaf, contrast = c("genotype", "RAP1_KO", "WT")) |>
+  as.data.frame() |>
+  filter(!is.na(padj)) |>
+  rownames_to_column(var = "gene_ID") |>
+  distinct(gene_ID)
+```
+
+## RAP3-KO Stolon
+27,656 genes.
+```{r}
+RAP3_ko_stolon_elig_genes <- results(dds_stolon, contrast = c("genotype", "RAP3_KO", "WT")) |>
+  as.data.frame() |>
+  filter(!is.na(padj)) |>
+  rownames_to_column(var = "gene_ID") |>
+  distinct(gene_ID)
+```
+
+## RAP3-KO Tuber
+26,631 genes.
+```{r}
+RAP3_ko_tuber_elig_genes <- results(dds_tuber, contrast = c("genotype", "RAP3_KO", "WT")) |>
+  as.data.frame() |>
+  filter(!is.na(padj)) |>
+  rownames_to_column(var = "gene_ID") |>
+  distinct(gene_ID)
+```
+
+
+# Full DESeq2 results (all tested genes)
+Unlike the DEG tables above, these also include the non-significant genes (the grey dots in the volcano plots). Only genes with an `NA` adjusted p-value are left out, since they can't be plotted. These tables are loaded into `LabelVolcanoPlots_12.15.2026.Rmd`, so that volcano plots can be remade without re-running DESeq2.
+
+## RAP1-KO Leaf
+```{r}
+RAP1_ko_leaf_all_genes <- results(dds_leaf, contrast = c("genotype", "RAP1_KO", "WT")) |>
+  as.data.frame() |>
+  filter(!is.na(padj)) |>
+  rownames_to_column(var = "gene_ID")
+```
+
+## RAP3-KO Stolon
+```{r}
+RAP3_ko_stolon_all_genes <- results(dds_stolon, contrast = c("genotype", "RAP3_KO", "WT")) |>
+  as.data.frame() |>
+  filter(!is.na(padj)) |>
+  rownames_to_column(var = "gene_ID")
+```
+
+## RAP3-KO Tuber
+```{r}
+RAP3_ko_tuber_all_genes <- results(dds_tuber, contrast = c("genotype", "RAP3_KO", "WT")) |>
+  as.data.frame() |>
+  filter(!is.na(padj)) |>
+  rownames_to_column(var = "gene_ID")
+```
+
+
+# Volcano plots for DEGs
+## RAP1-KO Leaf
+```{r}
+RAP1_ko_leaf_volcano <- prep_and_plot(DESeq_res = dds_leaf, mut_genotype = "RAP1_KO")
+```
+
+## RAP3-KO Stolon
+```{r}
+RAP3_ko_stolon_volcano <- prep_and_plot(DESeq_res = dds_stolon, mut_genotype = "RAP3_KO")
+```
+
+## RAP3-KO Tuber
+```{r}
+RAP3_ko_tuber_volcano <- prep_and_plot(DESeq_res = dds_tuber, mut_genotype = "RAP3_KO")
+```
+
+
+# RAP3 lines: log2 fold change correlation
+Do RAP3-2 and RAP3-8 change the *same genes* in the *same direction* relative to WT? This is a more direct check than correlating raw expression (above), and helps judge whether pooling the two lines as `RAP3_KO` is reasonable.
+1. Re-run DESeq2 per tissue with the two lines kept separate (`line` = WT, RAP3_2, RAP3_8), same batch handling as the pooled analysis
+2. Get log2FC of RAP3-2 vs. WT and RAP3-8 vs. WT, shrunken with `apeglm` (shrinkage pulls noisy fold changes of low-count genes toward 0, so they don't add noise to the correlation; requires the `apeglm` package to be installed)
+3. Correlate the two lines' log2FCs (Pearson & Spearman), per tissue, for (a) all tested genes and (b) only genes that are DEGs in either line
+
+## Per-line DESeq2 (stolon & tuber)
+```{r}
+dds_lines <- map(set_names(c("Stolon", "Tuber")), \(t) {
+  # Subset metadata to this tissue
+  meta_t <- meta[meta$tissue == t, ]
+
+  # New 'line' column: keeps RAP3-2 and RAP3-8 separate (WT as reference level)
+  meta_t$line <- case_when(
+    str_detect(meta_t$sample, "RAP3-2") ~ "RAP3_2",
+    str_detect(meta_t$sample, "RAP3-8") ~ "RAP3_8",
+    T ~ "WT"
+  )
+  meta_t$line <- factor(meta_t$line, levels = c("WT", "RAP3_2", "RAP3_8"))
+
+  # Same batch logic as the pooled analysis (variable of interest last)
+  des <- if (n_distinct(meta_t$batch) > 1) ~ batch + line else ~ line
+
+  DESeqDataSetFromMatrix(
+    countData = count_table[, rownames(meta_t)], # columns in the same order as colData
+    colData = meta_t[, -1],
+    design = des
+  ) |>
+    DESeq()
+})
+```
+
+## Shrunken log2FC per line, side by side
+```{r}
+# Pull shrunken log2FC + padj for one line vs. WT
+get_lfc <- function(dds, line) {
+  lfcShrink(dds, coef = paste0("line_", line, "_vs_WT"), type = "apeglm") |>
+    as.data.frame() |>
+    rownames_to_column(var = "gene_ID") |>
+    select(gene_ID, lfc = log2FoldChange, padj)
+}
+
+rap3_lfc <- map(dds_lines, \(dds) {
+  # One row per gene: lfc_RAP3_2, padj_RAP3_2, lfc_RAP3_8, padj_RAP3_8
+  inner_join(get_lfc(dds, "RAP3_2"), get_lfc(dds, "RAP3_8"),
+             by = "gene_ID", suffix = c("_RAP3_2", "_RAP3_8"))
+}) |>
+  list_rbind(names_to = "tissue") |>
+  # Keep genes actually tested in both contrasts (non-NA padj)
+  filter(!is.na(padj_RAP3_2), !is.na(padj_RAP3_8)) |>
+  # Flag genes that are DEGs (same cutoffs as above) in at least one line
+  mutate(deg_either = (padj_RAP3_2 < 0.05 & abs(lfc_RAP3_2) >= 1) |
+                      (padj_RAP3_8 < 0.05 & abs(lfc_RAP3_8) >= 1))
+
+# How many genes per tissue, and how many are DEGs in either line?
+rap3_lfc |> dplyr::count(tissue, deg_either)
+```
+
+## Pearson & Spearman correlations of log2FC (RAP3-2 vs. RAP3-8, per tissue)
+`same_direction` = fraction of genes whose log2FC has the same sign in both lines.
+```{r}
+# Summarise one gene set
+summarise_lfc_cor <- function(df, gene_set) {
+  df |>
+    group_by(tissue) |>
+    summarise(
+      gene_set       = gene_set,
+      n_genes        = n(),
+      pearson        = cor(lfc_RAP3_2, lfc_RAP3_8, method = "pearson"),
+      spearman       = cor(lfc_RAP3_2, lfc_RAP3_8, method = "spearman"),
+      same_direction = mean(sign(lfc_RAP3_2) == sign(lfc_RAP3_8))
+    )
+}
+
+rap3_lfc_cor <- bind_rows(
+  summarise_lfc_cor(rap3_lfc, "All tested genes"),
+  summarise_lfc_cor(filter(rap3_lfc, deg_either), "DEGs in either line")
+) |>
+  arrange(tissue)
+
+rap3_lfc_cor
+```
+
+## Scatter plot: RAP3-2 vs. RAP3-8 log2FC (one point per gene)
+```{r}
+rap3_lfc_plot <- ggplot(rap3_lfc, aes(x = lfc_RAP3_2, y = lfc_RAP3_8, color = deg_either)) +
+  geom_point(alpha = 0.4, size = 0.8) +
+  scale_color_manual(values = c("TRUE" = "#E34234", "FALSE" = "lightgrey"),
+                     name = "DEG in either line") +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  geom_vline(xintercept = 0, linetype = "dashed") +
+  geom_abline(slope = 1, intercept = 0, linetype = "dotted") + # 1:1 line
+  facet_wrap(~ tissue) +
+  labs(x = "RAP3-2 vs. WT log2FC (shrunken)",
+       y = "RAP3-8 vs. WT log2FC (shrunken)")
+
+rap3_lfc_plot
+```
+
+# Save results/plots
+## RAP1-KO Leaf
+```{r}
+# DESeq2 results
+write_tsv(x = RAP1_ko_leaf_results,
+          file = "/mnt/research/jjiang_plb/stric132/StRAP3/RNA-seq/DEGs/12.03.2026/RAP1_ko_leaf_results.tsv" ,
+          col_names = TRUE)
+
+# Full DESeq2 results (all tested genes, including non-significant)
+write_tsv(x = RAP1_ko_leaf_all_genes,
+          file = "/mnt/research/jjiang_plb/stric132/StRAP3/RNA-seq/DEGs/12.03.2026/RAP1_ko_leaf_all_genes.tsv" ,
+          col_names = TRUE)
+
+# Eligible genes (all genes tested in DEG analysis w/ a non-NA adjusted p-value)
+write_tsv(x = RAP1_ko_leaf_elig_genes,
+          file = "/mnt/research/jjiang_plb/stric132/StRAP3/RNA-seq/DEGs/12.03.2026/RAP1_ko_leaf_elig_genes.tsv" ,
+          col_names = FALSE)
+
+# Plot
+ggsave(plot = RAP1_ko_leaf_volcano,
+       filename = "/mnt/research/jjiang_plb/stric132/StRAP3/RNA-seq/DEGs/12.03.2026/RAP1_ko_leaf_volcano.svg",
+       device = "svg")
+ggsave(plot = RAP1_ko_leaf_volcano,
+       filename = "/mnt/research/jjiang_plb/stric132/StRAP3/RNA-seq/DEGs/12.03.2026/RAP1_ko_leaf_volcano.png",
+       device = "png")
+```
+
+## RAP3-KO Stolon
+```{r}
+# DESeq2 results
+write_tsv(x = RAP3_ko_stolon_results,
+          file = "/mnt/research/jjiang_plb/stric132/StRAP3/RNA-seq/DEGs/12.03.2026/RAP3_ko_stolon_results.tsv" ,
+          col_names = TRUE)
+
+# Full DESeq2 results (all tested genes, including non-significant)
+write_tsv(x = RAP3_ko_stolon_all_genes,
+          file = "/mnt/research/jjiang_plb/stric132/StRAP3/RNA-seq/DEGs/12.03.2026/RAP3_ko_stolon_all_genes.tsv" ,
+          col_names = TRUE)
+
+# Eligible genes (all genes tested in DEG analysis w/ a non-NA adjusted p-value)
+write_tsv(x = RAP3_ko_stolon_elig_genes,
+          file = "/mnt/research/jjiang_plb/stric132/StRAP3/RNA-seq/DEGs/12.03.2026/RAP3_ko_stolon_elig_genes.tsv" ,
+          col_names = FALSE)
+
+# Plot
+ggsave(plot = RAP3_ko_stolon_volcano,
+       filename = "/mnt/research/jjiang_plb/stric132/StRAP3/RNA-seq/DEGs/12.03.2026/RAP3_ko_stolon_volcano.svg",
+       device = "svg")
+ggsave(plot = RAP3_ko_stolon_volcano,
+       filename = "/mnt/research/jjiang_plb/stric132/StRAP3/RNA-seq/DEGs/12.03.2026/RAP3_ko_stolon_volcano.png",
+       device = "png")
+```
+
+## RAP3-KO Tuber
+```{r}
+# DESeq2 results
+write_tsv(x = RAP3_ko_tuber_results,
+          file = "/mnt/research/jjiang_plb/stric132/StRAP3/RNA-seq/DEGs/12.03.2026/RAP3_ko_tuber_results.tsv" ,
+          col_names = TRUE)
+
+# Full DESeq2 results (all tested genes, including non-significant)
+write_tsv(x = RAP3_ko_tuber_all_genes,
+          file = "/mnt/research/jjiang_plb/stric132/StRAP3/RNA-seq/DEGs/12.03.2026/RAP3_ko_tuber_all_genes.tsv" ,
+          col_names = TRUE)
+
+# Eligible genes (all genes tested in DEG analysis w/ a non-NA adjusted p-value)
+write_tsv(x = RAP3_ko_tuber_elig_genes,
+          file = "/mnt/research/jjiang_plb/stric132/StRAP3/RNA-seq/DEGs/12.03.2026/RAP3_ko_tuber_elig_genes.tsv" ,
+          col_names = FALSE)
+
+# Plot
+ggsave(plot = RAP3_ko_tuber_volcano,
+       filename = "/mnt/research/jjiang_plb/stric132/StRAP3/RNA-seq/DEGs/12.03.2026/RAP3_ko_tuber_volcano.svg",
+       device = "svg")
+ggsave(plot = RAP3_ko_tuber_volcano,
+       filename = "/mnt/research/jjiang_plb/stric132/StRAP3/RNA-seq/DEGs/12.03.2026/RAP3_ko_tuber_volcano.png",
+       device = "png")
+```
+
+# RAP3-KO: High-confidence DEGs
+Defined as those DEGs that are differentially expressed in both RAP3-KO genotypes.
+
+**Not run:** this section is from the earlier per-line analysis (RAP3-KO 2 and RAP3-KO 8 each vs. WT). The two lines are now pooled as `RAP3_KO`, so the per-line results objects below no longer exist. Kept for reference.
+
+## Tuber DEGs shared between RAP3-KO 2 and RAP3-KO 8?
+```{r, eval = FALSE}
+tuber_shared <- RAP3_ko2_tuber_results |>
+  filter(gene_ID %in% RAP3_ko8_tuber_results$gene_ID) |>
+  as_tibble() |>
+  distinct(gene_ID)
+```
+1,474 high-confidence RAP3-KO tuber DEGs.
+
+## Stolon DEGs shared between RAP3-KO 2 and RAP3-KO 8?
+```{r, eval = FALSE}
+stolon_shared <- RAP3_ko2_stolon_results |>
+  filter(gene_ID %in% RAP3_ko8_stolon_results$gene_ID) |>
+  as_tibble() |>
+  distinct(gene_ID)
+```
+148 high-confidence RAP3-KO stolon DEGs.
+
+
+
+

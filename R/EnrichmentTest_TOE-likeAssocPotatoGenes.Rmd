@@ -1,0 +1,154 @@
+---
+title: "From STREME results, get all Otava alleles associated w/ tuber ACRs containing
+  TOE2-like motif, \t# and test for significant enrichment in genes co-expressed w/
+  TOE1 (per Julia's Brose's expression atlas:  https://doi.org/10.1111/tpj.70557)"
+author: "Luke W. Strickland"
+date: "2025-12-05"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# Packages
+```{r}
+library(tidyverse)
+```
+
+# Files
+```{r}
+# STREME results (tuber ACRs assoc. w/ tuber-spec expressed genes vs. tuber ACRs assoc. w/ leaf-spec expressed genes)
+tuber_v_leaf <- read_tsv("/mnt/gs21/scratch/stric132/Otava_ASE/Brose_Atlantic_expression_atlas/tissue_spec_exp_genes/Otava_MHSs_assoc_tissue_spec_exp_genes/tuber_full_09.03.2025/STREME_results_09.03-05.2025/tuber_vs_leaf_09.05.2025/results/streme_sequences.tsv",
+                         col_names = TRUE)
+# Edge table for gene co-expression network from Brose et al., 2025: https://doi.org/10.1111/tpj.70557
+edge_table <- readRDS("/mnt/gs21/scratch/stric132/Otava_ASE/Brose_Atlantic_expression_atlas/atlanticv3_edgetable_param3.rds") # takes a bit to load in
+# Atlantic potato gene expression atlas, subsetted for genes for which Otava syntelogs are identified
+Atl_exp_atlas <- read_tsv(file = "/mnt/gs21/scratch/stric132/Otava_ASE/Brose_Atlantic_expression_atlas/AtlanticExpressionAtlas_subset_DMv6.1_Otava.tsv",
+                          col_names = TRUE)
+# Mapping of 'Otava' gene models to associated tuber ACRs (based on linear sequence proximity)
+all_tuber_mhs_DM <- read_tsv("/mnt/gs21/scratch/stric132/Otava_ASE/Brose_Atlantic_expression_atlas/tissue_spec_exp_genes/Otava_MHSs_assoc_tissue_spec_exp_genes/tuber_full_09.03.2025/all_tuber_MHSs_match2DMv6.1.tsv",
+                             col_names = TRUE)
+# Set of tuber-specific expressed Otava alleles and associated MHSs (tuber_MHSs_tuber_spec_exp.tsv)
+tuber_spec_exp_Otava <- read_tsv(file = "/mnt/gs21/scratch/stric132/Otava_ASE/Brose_Atlantic_expression_atlas/tissue_spec_exp_genes/Otava_MHSs_assoc_tissue_spec_exp_genes/tuber_full_09.03.2025/tuber_MHSs_tuber_spec_exp.tsv",
+                                 col_names = TRUE)
+# DMv6.1 functional annotation
+DM_func_anno <- read_tsv("/mnt/home/stric132/JiangLab/genomes/DMv6.1/annotation/DM_1-3_516_R44_potato.v6.1.working_models.func_anno.txt",
+                         col_names = c("DM_ID", "Annotation"))
+DM_func_anno_san_isoform <- DM_func_anno |>
+  mutate(DM_ID = str_extract(DM_ID, "^([^.]*\\.){2}[^.]*")) |> # remove isoform identifiers
+  distinct(DM_ID, .keep_all = TRUE) # distinct potato genes
+# Save this as new file for future reference
+write_tsv(DM_func_anno_san_isoform,
+          file = "/mnt/home/stric132/JiangLab/genomes/DMv6.1/annotation/DM_1-3_516_R44_potato.v6.1.working_models_sans_isoform.func_anno.txt",
+          col_names = FALSE)
+```
+
+# Get gene/MHS information for tuber-specific expressed genes assoc. w/ tuber ACRs containing TOE2-like motif (from STREME results)
+```{r}
+# Get tuber ACRs containing TOE2-like motif (232 tuber ACRs)
+toe2_motif <- tuber_v_leaf |>
+  filter(motif_ALT_ID == "STREME-1" & seq_Class == "tp") # only entries concerning this motif && classified as "true positive", or "tp"
+
+# Get genes assoc. w/ TOE2-like motif-containing ACRs
+toe2_assoc_genes <- all_tuber_mhs_DM |>
+  filter(peak_id %in% toe2_motif$seq_ID)
+# Probe this . . . how many Otava alleles? How many potato genes?
+toe2_assoc_genes |>
+  distinct(gene_id) |>
+  nrow() # 209 Otava alleles assoc. w/ TOE2-like motif
+toe2_assoc_genes |>
+  distinct(DM_ID) |>
+  nrow() # 109 actual potato genes (DMv6.1 IDs) assoc. w/ TOE2-like motif
+```
+
+# Determine total number of eligible genes co-expressed w/ TOE1 ###
+```{r}
+# Match tuber-spec expressed Otava alleles w/ assoc. tuber MHSs to DM_ID
+# --> get distinct set of tuber-specific expressed DMv6.1 genes that are associated with tuber MHSs
+tuber_spec_exp_DM <- all_tuber_mhs_DM |>
+  filter(gene_id %in% tuber_spec_exp_Otava$gene_id) |>
+  distinct(DM_ID, .keep_all = TRUE) # 510 tuber-spec expressed potato genes, for which an assoc. tuber MHS was used as input for STREME
+
+# Sanity check: Get only DM_IDs for potato genes for which Otava/Atlantic alleles can be successfully mapped
+# Remove isoform identifiers from full Atlantic exp table so this next bit works
+Atl_exp_atlas_sans_isoform <- Atl_exp_atlas |>
+  mutate(DM_ID = str_extract(DM_ID, "^([^.]*\\.){2}[^.]*"))
+# Save this file for later use: Atlantic expression atlas, subsetted for potato genes that can be matched from Atlantic to Otava, and w/ isoform identifiers removed from DMv6.1 genes
+write_tsv(Atl_exp_atlas_sans_isoform,
+          file = "/mnt/gs21/scratch/stric132/Otava_ASE/Brose_Atlantic_expression_atlas/AtlanticExpressionAtlas_subset_DMv6.1_sans_isoform_Otava.tsv",
+          col_names = TRUE)
+```
+
+# Set up a proper Fisher's exact using DM_IDs
+```{r}
+# Num. potato genes assoc. w/ TOE2-like motif = 109 genes
+toe2_assoc_genes |>
+  distinct(DM_ID) |>
+  nrow() # 109 actual potato genes (DMv6.1 IDs) assoc. w/ TOE2-like motif
+
+# Num. eligible tuber-specific expressed potato genes co-expressed w/ TOE1 (NOTE: all edges drawn in complete co-expression network have minimum Pearson's correlation coefficient r = 0.7) = 163 genes
+# First: Pull out Atlantic TOE1 alleles
+toe1_alleles <- Atl_exp_atlas_sans_isoform |>
+  filter(DM_ID == "Soltu.DM.11G025890") |> # filter Atlantic expression atlas for the TOE1 Atlantic alleles
+  pull(Gene_ID) # pull out Atlantic alleles as a character vector
+# Now get potato genes connected to TOE1
+toe1_connected <- edge_table |>
+  filter(from %in% toe1_alleles | to %in% toe1_alleles) |> # only Atlantic alleles connected to TOE1 in whole co-exp network
+  pivot_longer(cols = c(from, to),
+               names_to = "edge_pos",
+               values_to = "Atl_ID") |> # pivot longer
+  distinct(Atl_ID, .keep_all = TRUE) |> # get distinct Atlantic alleles
+  filter(!Atl_ID %in% toe1_alleles) |> # remove TOE1 alleles, as I am only aiming for genes connected to TOE1
+  left_join(Atl_exp_atlas_sans_isoform, join_by("Atl_ID" == "Gene_ID")) |> # join to Atlantic exp atlas to obtain DM_IDs
+  drop_na(DM_ID) |> # remove any lingering NA values for potato genes
+  filter(DM_ID %in% tuber_spec_exp_DM$DM_ID) |> # retain only potato genes connected to TOE1 in possible universe
+  distinct(DM_ID) # get distinct DM_IDs, i.e. unique potato genes connected to TOE1 in possible universe
+
+# Overlap (i.e., num. genes assoc. w/ TOE2-like motif & connected to TOE1) = 39
+toe_overlap <- toe2_assoc_genes |>
+  distinct(DM_ID) |>
+  filter(DM_ID %in% toe1_connected$DM_ID) # 39 genes that are both
+
+# Gene universe size of 626
+  # Determined by filtering expression table for genes exhibiting tuber-specific expression, which tuber ACRs were matched to --> used as input for STREME
+Atl_exp_atlas_sans_isoform |>
+  filter(str_detect(`Peak Tissue`, "Tuber"), Tau >= 0.8) |>
+  distinct(DM_ID) |>
+  nrow() # 626
+  
+# Fisher's exact set-up:
+overlap <- 39
+motif_only <- 70 # 109 - 39 = 70 genes assoc. w/ TOE2-like motif but not connected to TOE1
+connected_only <- 124 # 163 - 39 = 124 genes connected to TOE1 but not assoc. w/ TOE2-like motif
+neither <- 393 # 626 (universe) - 39 - 70 - 124 = 393
+# Create matrix
+toe_connect_v_motif_fisher_matrix <- matrix(c(overlap, motif_only, connected_only, neither), 
+                                            nrow = 2,
+                                            byrow = TRUE,
+                                            dimnames = list(TOE2_Assoc = c("Yes", "No"),
+                                                            TOE1_Connect = c("Yes", "No")))
+
+# Fisher's exact test
+toe_connect_v_motif_fisher_res <- fisher.test(toe_connect_v_motif_fisher_matrix, alternative = "greater")
+```
+RESULT: p-value = 0.008654, odds ratio = 1.764125
+INTERPRETATION: Significant enrichment.
+
+# Examine genes in overlap: what do we have here?
+```{r}
+# DMv6.1 functional annotations
+toe_overlap_func_anno <- DM_func_anno_san_isoform |>
+  filter(DM_ID %in% toe_overlap$DM_ID)
+write_tsv(toe_overlap_func_anno,
+          file = "/mnt/gs21/scratch/stric132/Otava_ASE/Brose_Atlantic_expression_atlas/Tuber_TOE_CandidateTargetGenes_12.10.2025/tuber_TOE_cand_targets_func_anno.tsv",
+          col_names = TRUE)
+
+# Atlantic expression atlas info
+toe_overlap_Atl_anno <- Atl_exp_atlas_sans_isoform |>
+  filter(DM_ID %in% toe_overlap$DM_ID)
+write_tsv(toe_overlap_Atl_anno,
+          file = "/mnt/gs21/scratch/stric132/Otava_ASE/Brose_Atlantic_expression_atlas/Tuber_TOE_CandidateTargetGenes_12.10.2025/tuber_TOE_cand_targets_Atlantic_atlas_anno.tsv",
+          col_names = TRUE)
+```
+

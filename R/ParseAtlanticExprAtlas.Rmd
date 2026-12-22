@@ -1,0 +1,264 @@
+---
+title: "Parse potato (cv. Atlantic) gene expression atlas for leaf-specific, tuber-specific, and equally expressed genes"
+author: "Luke W. Strickland"
+date: "2025-08-08"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+# Keep the same working directory for ALL chunks (knitr otherwise resets setwd() after each chunk)
+knitr::opts_knit$set(root.dir = "/mnt/gs21/scratch/stric132/Otava_ASE/Brose_Atlantic_expression_atlas/")
+```
+
+Parsing of Brose et al. potato (cv. Atlantic) gene expression atlas (courtesy of Dr. Julia Brose).
+
+Date last modified: 08.31.2025
+
+# Packages
+```{r}
+library(tidyverse)
+library(readxl)
+```
+
+# Set working directory
+```{r}
+setwd("/mnt/gs21/scratch/stric132/Otava_ASE/Brose_Atlantic_expression_atlas/")
+```
+
+# Files
+## Atlantic gene expression atlas (Excel)
+```{r}
+Atl_exp <- read_excel("SuppTable_S3_AtlanticExpression.xlsx", skip = 1)
+```
+
+# Get tissue-specific expressed genes
+From this Atlantic gene expression atlas, I want to determine genes that exhibit:
+
+1. Tuber-specific expression
+2. Leaf-specific expression
+
+## Tuber-specific
+All genes w/ peak expression in tuber + Tau value >= 0.8 (tissue/condition specific):
+```{r}
+tuber_specific <- Atl_exp |>
+  filter(`Peak Tissue` %in% c("Tuber Stage 1", "Tuber Stage 2", "Tuber Stage 3", "Tuber Stage 4", "Tuber Stage 5")) |>
+  filter(Tau >= 0.8) |>
+  select(Gene_ID, DM_ID, At_ID, Function, Module, `Peak Tissue`, Tau) |>
+  distinct(DM_ID, .keep_all = TRUE) |>
+  drop_na(DM_ID)
+# 1,663 DMv6.1 genes representing 2,951 Atlantic syntelogs/alleles
+```
+
+## Leaf-specific
+All genes w/ peak expression in leaves (in timecourse, no biotic/abiotic stress treatment) + Tau value >= 0.8 (tissue/condition specific):
+```{r}
+leaf_specific <- Atl_exp |>
+  filter(`Peak Tissue` %in% c("Leaf 6am Start", "Leaf 10am", "Leaf 2pm", "Leaf 6pm", "Leaf 10 pm", "Leaf 2am", "Leaf 6am End")) |>
+  filter(Tau >= 0.8) |>
+  select(Gene_ID, DM_ID, At_ID, Function, Module, `Peak Tissue`, Tau) |>
+  distinct(DM_ID, .keep_all = TRUE) |>
+  drop_na(DM_ID)
+# 1,621 DMv6.1 genes representing 2,709 Atlantic syntelogs/alleles
+```
+
+# Get Otava syntelogs of DMv6.1 genes
+From updates on 08.10.2025.
+
+## Load + reformat potato syntelogs
+Load in long form/SpudDB potato syntelogs and convert it to wide format (special thanks to John Hamilton at the Buell Lab for this).
+```{r}
+syntelogs_db <- read_tsv("/mnt/home/stric132/JiangLab/DMv6.1_syntelogs_JohnHamilton/DM_v6_1.syntelogs.db_table.txt",
+                         col_names = FALSE)
+# Filter for syntelogs in Atlantic + Otava
+syntelogs_simple <- syntelogs_db |>
+  filter(X3 %in% c("Atlantic", "Otava")) |>
+  rename(DM_ID = X1, Syntelog_ID = X2, Genome = X3)
+# Pivot wide: creates list-cols that I will need to separate later
+syntelogs_wide <- syntelogs_simple |>
+  pivot_wider(
+    names_from = Genome,
+    values_from = Syntelog_ID)
+```
+
+## Make list of DM + Otava syntelogs only
+Use `leaf_specific` & `tuber_specific` tibbles, match DM_ID to DM_ID in `syntelogs_wide_Otava_only`.
+```{r}
+# Make list of DM + Otava syntelogs only
+syntelogs_wide_Otava_only <- syntelogs_wide |>
+  select(DM_ID, Otava) |>
+  unnest_wider(Otava, names_sep = "_") |>
+  select(DM_ID, Otava_1, Otava_2, Otava_3, Otava_4) |> # just choose one representative syntelog per haplotype, if one exists!
+  rowwise() |>
+  mutate(
+    Otava_St1 = first(na.omit(c_across(starts_with("Otava_"))[str_detect(c_across(starts_with("Otava_")), "^St1-")])),
+    Otava_St2 = first(na.omit(c_across(starts_with("Otava_"))[str_detect(c_across(starts_with("Otava_")), "^St2-")])),
+    Otava_He1 = first(na.omit(c_across(starts_with("Otava_"))[str_detect(c_across(starts_with("Otava_")), "^He1-")])),
+    Otava_He2 = first(na.omit(c_across(starts_with("Otava_"))[str_detect(c_across(starts_with("Otava_")), "^He2-")]))
+  ) |>
+  ungroup() |>
+  select(DM_ID, Otava_St1, Otava_St2, Otava_He1, Otava_He2) # FINALLY; takes about a minute to do this computation, be patient
+```
+
+# Join tissue-specific expressed genes w/ Otava syntelogs
+## Leaf-specific
+Join w/ `leaf_specific` tibble --> Assign leaf-specific-expressed Atlantic genes to Otava syntelogs!
+```{r}
+# Edit leaf_specific tibble to remove isoform identifiers
+leaf_specific <- leaf_specific |>
+  mutate(DM_ID = str_extract(DM_ID, "^([^.]*\\.){2}[^.]*")) # grabs everything before third "." (isoform identifier)
+# Join w/ leaf_specific tibble
+leaf_specific_otava_join <- leaf_specific |>
+  left_join(syntelogs_wide_Otava_only, by = "DM_ID") |> # join by DM_ID
+  relocate(Otava_St1, Otava_St2, Otava_He1, Otava_He2, .after = DM_ID) |> # move matched Otava syntelogs after DM_ID in joined tibble
+  filter(!if_all(c(Otava_St1, Otava_St2, Otava_He1, Otava_He2), is.na)) # remove all rows for which no Otava syntelogs were identified
+# Result: 507 leaf-specific expressed genes in Otava
+```
+
+## Tuber-specific
+Join w/ `tuber_specific` tibble --> Assign tuber-specific-expressed Atlantic genes to Otava syntelogs!
+```{r}
+# Edit leaf_specific tibble to remove isoform identifiers
+tuber_specific <- tuber_specific |>
+  mutate(DM_ID = str_extract(DM_ID, "^([^.]*\\.){2}[^.]*")) # grabs everything before third "." (isoform identifier)
+# Join w/ tuber_specific tibble
+tuber_specific_otava_join <- tuber_specific |>
+  left_join(syntelogs_wide_Otava_only, by = "DM_ID") |> # join by DM_ID
+  relocate(Otava_St1, Otava_St2, Otava_He1, Otava_He2, .after = DM_ID) |> # move matched Otava syntelogs after DM_ID in joined tibble
+  filter(!if_all(c(Otava_St1, Otava_St2, Otava_He1, Otava_He2), is.na)) # remove all rows for which no Otava syntelogs were identified
+# Result: 626 tuber-specific expressed genes in Otava
+```
+
+## Remove genes shared between leaf-specific & tuber-specific lists
+```{r}
+# Get a list of DM_IDs shared between leaf-specific_otava_join and tuber_specific_otava_join (ends up being 82 DM_IDs)
+shared_DM_ids <- leaf_specific_otava_join |>
+  filter(DM_ID %in% tuber_specific_otava_join$DM_ID)
+# Deduct these 82 DM_IDs from leaf_specific_otava_join, as they are not truly leaf-specific (yields 425 truly leaf-specific genes)
+leaf_specific_otava_join <- leaf_specific_otava_join |>
+  filter(!DM_ID %in% shared_DM_ids$DM_ID)
+```
+
+```{r}
+# Deduct 82 shared DM_IDs from tuber_specific_otava_join, as they are not truly tuber-specific (yields 544 truly tuber-specific genes)
+tuber_specific_otava_join <- tuber_specific_otava_join |>
+  filter(!DM_ID %in% shared_DM_ids$DM_ID)
+```
+
+# Leaf-specific expressed genes in Otava
+## Save full list
+Write new TSV w/ this info:
+```{r}
+dir.create("/mnt/gs21/scratch/stric132/Otava_ASE/Brose_Atlantic_expression_atlas/tissue_spec_exp_genes/")
+dir.create("/mnt/gs21/scratch/stric132/Otava_ASE/Brose_Atlantic_expression_atlas/tissue_spec_exp_genes/leaf/")
+write_tsv(leaf_specific_otava_join, "tissue_spec_exp_genes/leaf/all_leaf_specific_exp_genes.tsv", col_names = TRUE)
+```
+
+## Subgroups based on # of Otava annotated alleles
+Now, I want to create subgroups of these 507 leaf-specific-expressed genes based on # of Otava annotated alleles.
+```{r}
+# Four alleles: 326 tetraallelic genes (most of the genes!)
+leaf_spec_tetraallelic <- leaf_specific_otava_join |>
+  filter(!if_any(c(Otava_St1, Otava_St2, Otava_He1, Otava_He2), is.na))
+write_tsv(leaf_spec_tetraallelic, "tissue_spec_exp_genes/leaf/tetra_leaf_specific_exp_genes.tsv", col_names = TRUE)
+# Three alleles: 55 triallelic genes
+leaf_spec_triallelic <- leaf_specific_otava_join |>
+  filter(rowSums(across(c(Otava_St1, Otava_St2, Otava_He1, Otava_He2), is.na)) == 1)
+write_tsv(leaf_spec_triallelic, "tissue_spec_exp_genes/leaf/tri_leaf_specific_exp_genes.tsv", col_names = TRUE)
+# Two alleles: 23 biallelic genes
+leaf_spec_biallelic <- leaf_specific_otava_join |>
+  filter(rowSums(across(c(Otava_St1, Otava_St2, Otava_He1, Otava_He2), is.na)) == 2)
+write_tsv(leaf_spec_biallelic, "tissue_spec_exp_genes/leaf/bi_leaf_specific_exp_genes.tsv", col_names = TRUE)
+# One allele: 21 monoallelic genes
+leaf_spec_monoallelic <- leaf_specific_otava_join |>
+  filter(rowSums(across(c(Otava_St1, Otava_St2, Otava_He1, Otava_He2), is.na)) == 3)
+write_tsv(leaf_spec_monoallelic, "tissue_spec_exp_genes/leaf/mono_leaf_specific_exp_genes.tsv", col_names = TRUE)
+```
+
+# Tuber-specific expressed genes in Otava
+## Save full list
+Write new TSV w/ this info:
+```{r}
+dir.create("/mnt/gs21/scratch/stric132/Otava_ASE/Brose_Atlantic_expression_atlas/tissue_spec_exp_genes/tuber/")
+write_tsv(tuber_specific_otava_join, "tissue_spec_exp_genes/tuber/all_tuber_specific_exp_genes.tsv", col_names = TRUE)
+```
+
+## Subgroups based on # of Otava annotated alleles
+Now, I want to create subgroups of these 626 tuber-specific-expressed genes based on # of Otava annotated alleles.
+```{r}
+# Four alleles: 413 tetraallelic genes (most of the genes!)
+tuber_spec_tetraallelic <- tuber_specific_otava_join |>
+  filter(!if_any(c(Otava_St1, Otava_St2, Otava_He1, Otava_He2), is.na))
+write_tsv(tuber_spec_tetraallelic, "tissue_spec_exp_genes/tuber/tetra_tuber_specific_exp_genes.tsv", col_names = TRUE)
+# Three alleles: 65 triallelic genes
+tuber_spec_triallelic <- tuber_specific_otava_join |>
+  filter(rowSums(across(c(Otava_St1, Otava_St2, Otava_He1, Otava_He2), is.na)) == 1)
+write_tsv(tuber_spec_triallelic, "tissue_spec_exp_genes/tuber/tri_tuber_specific_exp_genes.tsv", col_names = TRUE)
+# Two alleles: 39 biallelic genes
+tuber_spec_biallelic <- tuber_specific_otava_join |>
+  filter(rowSums(across(c(Otava_St1, Otava_St2, Otava_He1, Otava_He2), is.na)) == 2)
+write_tsv(tuber_spec_biallelic, "tissue_spec_exp_genes/tuber/bi_tuber_specific_exp_genes.tsv", col_names = TRUE)
+# One allele: 27 monoallelic genes
+tuber_spec_monoallelic <- tuber_specific_otava_join |>
+  filter(rowSums(across(c(Otava_St1, Otava_St2, Otava_He1, Otava_He2), is.na)) == 3)
+write_tsv(tuber_spec_monoallelic, "tissue_spec_exp_genes/tuber/mono_tuber_specific_exp_genes.tsv", col_names = TRUE)
+```
+
+# Equally expressed genes in Otava
+From updates on 08.25.2025.
+
+I want to also build a list of "equally expressed genes" . . . i.e., all other genes not leaf-specific or tuber-specific. This will serve as control sequences when performing motif searches/enrichments later.
+
+## Get equally expressed genes
+```{r}
+# Simplify original Atl_exp Atlantic expression atlas
+Atl_exp_simpl <- Atl_exp |>
+  select(Gene_ID, DM_ID, At_ID, Function, Module, `Peak Tissue`, Tau) |>
+  distinct(DM_ID, .keep_all = TRUE) |>
+  drop_na(DM_ID)
+# Use leaf_specific + tuber_specific gene sets to identify all other genes that don't fit into that category
+equal_exp <- Atl_exp_simpl |>
+  filter(!DM_ID %in% leaf_specific$DM_ID) |>
+  filter(!DM_ID %in% tuber_specific$DM_ID)
+```
+
+## Join w/ Otava syntelogs
+Now join w/ Otava syntelogs using the same strategy as before.
+```{r}
+# Remove isoform identifiers
+equal_exp <- equal_exp |>
+  mutate(DM_ID = str_extract(DM_ID, "^([^.]*\\.){2}[^.]*")) # grabs everything before third "." (isoform identifier)
+# Join w/ equal-expressed tibble
+equal_exp_otava_join <- equal_exp |>
+  left_join(syntelogs_wide_Otava_only, by = "DM_ID") |> # join by DM_ID
+  relocate(Otava_St1, Otava_St2, Otava_He1, Otava_He2, .after = DM_ID) |> # move matched Otava syntelogs after DM_ID in joined tibble
+  filter(!if_all(c(Otava_St1, Otava_St2, Otava_He1, Otava_He2), is.na)) # remove all rows for which no Otava syntelogs were identified
+# Result: 17,949 equal-expressed genes matched w/ Otava syntelogs
+# FINAL CHECK FOR SHARED DM_IDs w/ leaf_specific_otava_join + tuber_specific_otava_join (16,980 truly equally expressed DMv6.1 genes)
+equal_exp_otava_join <- equal_exp_otava_join |>
+  filter(!DM_ID %in% leaf_specific_otava_join$DM_ID) |>
+  filter(!DM_ID %in% tuber_specific_otava_join$DM_ID)
+dir.create("/mnt/gs21/scratch/stric132/Otava_ASE/Brose_Atlantic_expression_atlas/tissue_spec_exp_genes/equal_exp_genes/")
+write_tsv(equal_exp_otava_join, "tissue_spec_exp_genes/equal_exp_genes/all_equal_exp_genes.tsv")
+```
+
+## Subgroups based on # of Otava annotated alleles
+Now, I want to create subgroups of these equal-expressed genes based on # of Otava annotated alleles.
+```{r}
+# Four alleles: 14,361 tetraallelic genes (most of the genes!)
+equal_exp_tetraallelic <- equal_exp_otava_join |>
+  filter(!if_any(c(Otava_St1, Otava_St2, Otava_He1, Otava_He2), is.na))
+write_tsv(equal_exp_tetraallelic, "tissue_spec_exp_genes/equal_exp_genes/tetra_equal_exp_genes.tsv", col_names = TRUE)
+# Three alleles: 1,718 triallelic genes
+equal_exp_triallelic <- equal_exp_otava_join |>
+  filter(rowSums(across(c(Otava_St1, Otava_St2, Otava_He1, Otava_He2), is.na)) == 1)
+write_tsv(equal_exp_triallelic, "tissue_spec_exp_genes/equal_exp_genes/tri_equal_exp_genes.tsv", col_names = TRUE)
+# Two alleles: 566 biallelic genes
+equal_exp_biallelic <- equal_exp_otava_join |>
+  filter(rowSums(across(c(Otava_St1, Otava_St2, Otava_He1, Otava_He2), is.na)) == 2)
+write_tsv(equal_exp_biallelic, "tissue_spec_exp_genes/equal_exp_genes/bi_equal_exp_genes.tsv", col_names = TRUE)
+# One allele: 335 monoallelic genes
+equal_exp_monoallelic <- equal_exp_otava_join |>
+  filter(rowSums(across(c(Otava_St1, Otava_St2, Otava_He1, Otava_He2), is.na)) == 3)
+write_tsv(equal_exp_monoallelic, "tissue_spec_exp_genes/equal_exp_genes/mono_equal_exp_genes.tsv", col_names = TRUE)
+```
